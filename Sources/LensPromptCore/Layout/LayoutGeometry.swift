@@ -107,14 +107,6 @@ public enum LayoutGeometry {
         return r
     }
 
-    /// Screen with the largest intersection with `rect`.
-    public static func screen(containing rect: CGRect, screens: [ScreenDescriptor]) -> ScreenDescriptor? {
-        screens.max(by: { area($0.frame.intersection(rect)) < area($1.frame.intersection(rect)) })
-            .flatMap { area($0.frame.intersection(rect)) > 0 ? $0 : nil } ?? screens.first
-    }
-
-    private static func area(_ r: CGRect) -> CGFloat { r.isNull ? 0 : r.width * r.height }
-
     /// Absolute lens point from the phone outline and normalized lens offset
     /// (x from the outline's left edge, y from its top edge, both 0...1).
     public static func lensPoint(phone: CGRect, lensOffset: CGPoint) -> CGPoint {
@@ -140,13 +132,18 @@ public enum LayoutGeometry {
         return clamp(r, into: bounds)
     }
 
-    /// The active-line edge implied by an arrangement.
-    public static func activeEdge(for arrangement: PhoneArrangement, current: ActiveLineEdge) -> ActiveLineEdge {
+    /// Single source of truth for which edge of the prompt holds the active reading line.
+    public static func effectiveActiveEdge(arrangement: PhoneArrangement, fallback: ActiveLineEdge) -> ActiveLineEdge {
         switch arrangement {
         case .phoneBelowText: return .bottom
         case .phoneAboveText: return .top
-        case .free: return current
+        case .free: return fallback
         }
+    }
+
+    /// The active-line edge implied by an arrangement.
+    public static func activeEdge(for arrangement: PhoneArrangement, current: ActiveLineEdge) -> ActiveLineEdge {
+        effectiveActiveEdge(arrangement: arrangement, fallback: current)
     }
 
     /// Normalized rectangle from a mouse drag between two points, or nil if too small.

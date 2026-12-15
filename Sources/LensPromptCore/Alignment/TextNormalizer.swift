@@ -35,50 +35,58 @@ public enum TextNormalizer {
         ("'d", ["would"]), ("'m", ["am"]),
     ]
 
+    private static let enUSLocale = Locale(identifier: "en_US")
+    private static let apostropheSet = CharacterSet(charactersIn: "'")
+    private static let alphanumerics = CharacterSet.alphanumerics
+
     /// Splits free text into raw word candidates with their UTF-16 ranges.
     /// Hyphens, slashes and dashes split words; apostrophes stay inside words.
     public static func rawWords(in text: String) -> [(word: String, range: NSRange)] {
         var result: [(String, NSRange)] = []
-        let ns = text as NSString
-        var current = ""
-        var start = -1
-        var i = 0
-        let length = ns.length
-        func flush(_ end: Int) {
-            if !current.isEmpty, start >= 0 {
-                result.append((current, NSRange(location: start, length: end - start)))
-            }
-            current = ""
-            start = -1
-        }
-        while i < length {
-            let r = ns.rangeOfComposedCharacterSequence(at: i)
-            let ch = ns.substring(with: r)
+        var wordStart: String.Index?
+        var wordStartUTF16 = 0
+        var utf16Pos = 0
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let next = text.index(after: idx)
+            let ch = text[idx]
+            let chLen = ch.utf16.count
             if isWordCharacter(ch) {
-                if start < 0 { start = r.location }
-                current += ch
-            } else {
-                flush(r.location)
+                if wordStart == nil {
+                    wordStart = idx
+                    wordStartUTF16 = utf16Pos
+                }
+            } else if let start = wordStart {
+                result.append((String(text[start..<idx]), NSRange(location: wordStartUTF16, length: utf16Pos - wordStartUTF16)))
+                wordStart = nil
             }
-            i = r.location + r.length
+            utf16Pos += chLen
+            idx = next
         }
-        flush(length)
+        if let start = wordStart {
+            result.append((String(text[start..<text.endIndex]), NSRange(location: wordStartUTF16, length: utf16Pos - wordStartUTF16)))
+        }
         return result
     }
 
-    private static func isWordCharacter(_ ch: String) -> Bool {
-        if ch == "'" || ch == "\u{2019}" || ch == "%" || ch == "&" { return true }
+    private static func isWordCharacter(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first else { return false }
-        return CharacterSet.alphanumerics.contains(scalar)
+        let v = scalar.value
+        if v < 128 {
+            return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+                || (ch.unicodeScalars.count == 1 && (v == 39 || v == 37 || v == 38))
+        }
+        if v == 0x2019 && ch.unicodeScalars.count == 1 { return true }
+        return alphanumerics.contains(scalar)
     }
 
     /// Normalizes one raw word into zero or more comparison tokens.
     public static func normalize(word raw: String) -> [String] {
         var w = raw.lowercased()
             .replacingOccurrences(of: "\u{2019}", with: "'")
-            .folding(options: [.diacriticInsensitive], locale: Locale(identifier: "en_US"))
+            .folding(options: [.diacriticInsensitive], locale: enUSLocale)
         // Trim stray apostrophes ('quoted' words, plural possessives like dogs').
-        w = w.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+        w = w.trimmingCharacters(in: apostropheSet)
         if w.isEmpty { return [] }
         if w == "&" { return ["and"] }
         if w.hasSuffix("%") {

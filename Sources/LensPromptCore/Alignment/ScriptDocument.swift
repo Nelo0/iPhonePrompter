@@ -4,7 +4,6 @@ import Foundation
 public struct ScriptToken: Equatable, Sendable {
     public let text: String           // normalized form used for matching
     public let range: NSRange         // UTF-16 range of the original word in the display text
-    public let wordIndex: Int         // index of the original (display) word
     public let weight: Double         // matching weight (stopwords count less)
 }
 
@@ -25,7 +24,7 @@ public struct ScriptDocument: Equatable, Sendable {
         let ns = text as NSString
         let words = TextNormalizer.rawWords(in: text)
         var previousEnd = 0
-        for (wi, w) in words.enumerated() {
+        for w in words {
             // A sentence starts after ., !, ?, a blank line, or a Markdown heading/list break.
             let gap = ns.substring(with: NSRange(location: previousEnd, length: w.range.location - previousEnd))
             let normalized = TextNormalizer.normalize(word: w.word)
@@ -34,7 +33,7 @@ public struct ScriptDocument: Equatable, Sendable {
                 sentenceStarts.append(tokens.count)
             }
             for n in normalized {
-                tokens.append(ScriptToken(text: n, range: w.range, wordIndex: wi,
+                tokens.append(ScriptToken(text: n, range: w.range,
                                           weight: TextNormalizer.stopwords.contains(n) ? 0.45 : 1.0))
             }
             previousEnd = w.range.location + w.range.length
@@ -60,10 +59,5 @@ public struct ScriptDocument: Equatable, Sendable {
         var idx = lo
         while idx > 0 && tokens[idx - 1].range == tokens[idx].range { idx -= 1 }
         return idx
-    }
-
-    /// First token index of the sentence containing `index`.
-    public func sentenceStart(containing index: Int) -> Int {
-        sentenceStarts.last(where: { $0 <= index }) ?? 0
     }
 }

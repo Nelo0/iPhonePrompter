@@ -72,11 +72,14 @@ public final class ScriptAligner {
     private var scriptIDs: [Int] = []
     private var fuzzyCache: [Int: Double] = [:]
 
-    // Reused DP buffers (flat, row-major) to keep per-update cost low.
+    // Reused DP and scratch buffers to keep per-update allocations near zero.
     private var bufH: [Double] = []
     private var bufM: [Int] = []
     private var bufN: [Double] = []
     private var bufC: [Int] = []
+    private var tailBuf: [Int] = []
+    private var editPrev: [Int] = []
+    private var editCur: [Int] = []
 
     public init(document: ScriptDocument, config: AlignmentConfig = AlignmentConfig()) {
         self.document = document
@@ -96,6 +99,11 @@ public final class ScriptAligner {
     /// Replaces the script and resets all matching state.
     public func replace(document: ScriptDocument, position: Int = 0) {
         self.document = document
+        if vocab.count > 4096 {
+            vocab.removeAll(keepingCapacity: false)
+            vocabBytes.removeAll(keepingCapacity: false)
+            fuzzyCache.removeAll(keepingCapacity: false)
+        }
         scriptIDs = document.tokens.map { id(for: $0.text) }
         reset(to: position)
     }
@@ -153,23 +161,32 @@ public final class ScriptAligner {
     }
 
     private func align() -> AlignmentOutcome {
-        let spoken = finalized + volatileTokens
+        let spokenLen = finalized.count + volatileTokens.count
         let total = spokenCount
-        guard !document.tokens.isEmpty, !spoken.isEmpty else {
+        guard !document.tokens.isEmpty, spokenLen > 0 else {
             return AlignmentOutcome(position: position, moved: false, status: status)
         }
-        let tail = Array(spoken.suffix(config.tailLength))
-        let tailStartAbs = total - tail.count
+        let tailCount = min(config.tailLength, spokenLen)
+        tailBuf.removeAll(keepingCapacity: true)
+        let fromVolatile = min(tailCount, volatileTokens.count)
+        let fromFinalized = tailCount - fromVolatile
+        if fromFinalized > 0 {
+            tailBuf.append(contentsOf: finalized[(finalized.count - fromFinalized)...])
+        }
+        if fromVolatile > 0 {
+            tailBuf.append(contentsOf: volatileTokens[(volatileTokens.count - fromVolatile)...])
+        }
+        let tailStartAbs = total - tailCount
         let lo = max(0, position - config.backWindow)
         let hi = min(document.tokens.count, position + config.forwardWindow)
 
         var moved = false
         var accepted = false
-        if let best = bestCandidate(tail: tail, tailStartAbs: tailStartAbs, scriptRange: lo..<hi, local: true) {
+        if let best = bestCandidate(tailStartAbs: tailStartAbs, scriptRange: lo..<hi, local: true) {
             (accepted, moved) = apply(best)
         }
         if !accepted, status == .lost || unmatchedSince(total) >= config.lostAfter,
-           let found = reacquire(tail: tail, tailStartAbs: tailStartAbs) {
+           let found = reacquire(tailStartAbs: tailStartAbs) {
             (accepted, moved) = apply(found)
         }
         let unmatched = unmatchedSince(total)
@@ -214,11 +231,11 @@ public final class ScriptAligner {
         let maxLen = max(a.count, b.count)
         if maxLen >= 5 {
             let limit = maxLen >= 8 ? 2 : 1
-            if abs(a.count - b.count) <= limit, Self.editDistance(a, b, limit: limit) <= limit { v = 0.75 }
+            if abs(a.count - b.count) <= limit, editDistance(a, b, limit: limit) <= limit { v = 0.75 }
         }
         // A word still being recognized ("telep" for "teleprompter").
         if v == 0, isLastPartial, a.count >= 3, b.count > a.count, b.starts(with: a) { v = 0.6 }
-        if fuzzyCache.count > 200_000 { fuzzyCache.removeAll(keepingCapacity: true) }
+        if fuzzyCache.count >= 16_384 { fuzzyCache.removeAll(keepingCapacity: true) }
         fuzzyCache[key] = v
         return v
     }
@@ -226,8 +243,8 @@ public final class ScriptAligner {
     /// Smith–Waterman style local alignment of the spoken tail against a script range.
     /// Tracks, per cell, matched-token count and the score contributed by *new* spoken
     /// tokens (those after the last accepted match) so stale words cannot move the position.
-    private func bestCandidate(tail: [Int], tailStartAbs: Int, scriptRange: Range<Int>, local: Bool) -> Candidate? {
-        let m = tail.count, n = scriptRange.count
+    private func bestCandidate(tailStartAbs: Int, scriptRange: Range<Int>, local: Bool) -> Candidate? {
+        let m = tailBuf.count, n = scriptRange.count
         guard m > 0, n > 0 else { return nil }
         let mismatch = 0.55, gapSpoken = 0.35, gapScript = 0.3
         let width = n + 1
@@ -247,7 +264,7 @@ public final class ScriptAligner {
             bufH[row] = 0; bufM[row] = 0; bufN[row] = 0; bufC[row] = 0
             let isNew = tailStartAbs + i - 1 > lastMatchedSpokenIndex
             let newSpokenThroughI = max(0, tailStartAbs + i - 1 - lastMatchedSpokenIndex)
-            let sid = tail[i - 1]
+            let sid = tailBuf[i - 1]
             let partial = i - 1 == lastPartialIndex
             for j in 1...n {
                 let f = similarityFactor(sid, scriptIDs[lo + j - 1], isLastPartial: partial)
@@ -292,7 +309,7 @@ public final class ScriptAligner {
 
     /// Forward-only whole-script search used when tracking is lost. Requires a long,
     /// unambiguous match so common phrases cannot cause a distant jump.
-    private func reacquire(tail: [Int], tailStartAbs: Int) -> Candidate? {
+    private func reacquire(tailStartAbs: Int) -> Candidate? {
         let range = position..<document.tokens.count
         guard range.count > 0 else { return nil }
         var cands: [Candidate] = []
@@ -300,7 +317,7 @@ public final class ScriptAligner {
         var start = range.lowerBound
         while start < range.upperBound {
             let end = min(range.upperBound, start + chunk + overlap)
-            if let c = bestCandidate(tail: tail, tailStartAbs: tailStartAbs, scriptRange: start..<end, local: false) {
+            if let c = bestCandidate(tailStartAbs: tailStartAbs, scriptRange: start..<end, local: false) {
                 cands.append(c)
             }
             start += chunk
@@ -311,22 +328,28 @@ public final class ScriptAligner {
         return rivals.isEmpty ? top : nil
     }
 
-    static func editDistance(_ a: [UInt8], _ b: [UInt8], limit: Int) -> Int {
+    private func editDistance(_ a: [UInt8], _ b: [UInt8], limit: Int) -> Int {
         if a.isEmpty { return b.count }
         if b.isEmpty { return a.count }
         if abs(a.count - b.count) > limit { return limit + 1 }
-        var prev = Array(0...b.count)
-        var cur = [Int](repeating: 0, count: b.count + 1)
+        let cols = b.count + 1
+        if editPrev.count < cols {
+            editPrev = [Int](repeating: 0, count: cols)
+            editCur = [Int](repeating: 0, count: cols)
+        }
+        for j in 0..<cols { editPrev[j] = j }
         for i in 1...a.count {
-            cur[0] = i
-            var rowMin = cur[0]
+            editCur[0] = i
+            var rowMin = i
+            let ai = a[i - 1]
             for j in 1...b.count {
-                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
-                rowMin = min(rowMin, cur[j])
+                let v = min(editPrev[j] + 1, editCur[j - 1] + 1, editPrev[j - 1] + (ai == b[j - 1] ? 0 : 1))
+                editCur[j] = v
+                if v < rowMin { rowMin = v }
             }
             if rowMin > limit { return limit + 1 }
-            swap(&prev, &cur)
+            swap(&editPrev, &editCur)
         }
-        return prev[b.count]
+        return editPrev[b.count]
     }
 }

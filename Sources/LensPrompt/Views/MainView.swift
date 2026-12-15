@@ -6,327 +6,462 @@ struct MainView: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        HSplitView {
-            SidebarView(model: model)
-                .frame(minWidth: 240, idealWidth: 260, maxWidth: 280)
-            VStack(spacing: 0) {
-                if let banner = model.banner { BannerView(model: model, banner: banner) }
-                RecordingBar(model: model)
-                Divider()
-                GeometryReader { geometry in
-                    if !model.settings.previewHidden && geometry.size.width >= 900 {
-                        HSplitView {
-                            ScriptEditorPane(model: model).frame(minWidth: 360, idealWidth: 520)
-                            VStack(spacing: 14) {
-                                HStack {
-                                    Text("Camera preview").font(.system(size: 12, weight: .medium))
-                                    Spacer()
-                                    Text(model.videoFormatText).font(.system(size: 10, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
-                                }
-                                let preview = PreviewPane(model: model)
-                                preview.aspectRatio(preview.videoAspect, contentMode: .fit)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(24)
-                            .frame(minWidth: 360, idealWidth: 520, maxHeight: .infinity, alignment: .top)
-                        }
-                    } else {
-                        VSplitView {
-                            if !model.settings.previewHidden {
-                                PreviewPane(model: model).frame(minHeight: 180, idealHeight: 300)
-                                    .padding(.horizontal, 24).padding(.vertical, 18)
-                            }
-                            ScriptEditorPane(model: model).frame(minHeight: 140)
-                        }
+        VStack(spacing: 0) {
+            if let banner = model.banner {
+                BannerView(model: model, banner: banner)
+                Divider().overlay(StudioTheme.border)
+            }
+            RecordingBar(model: model)
+            Divider().overlay(StudioTheme.border)
+            GeometryReader { geo in
+                let railWidth = min(380, max(320, geo.size.width * 0.34))
+                HStack(spacing: 0) {
+                    ScriptEditorPane(model: model, wide: geo.size.width >= 960)
+                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                    if !model.settings.previewHidden {
+                        Divider().overlay(StudioTheme.border)
+                        MarginRailView(model: model).frame(width: railWidth).frame(maxHeight: .infinity)
                     }
                 }
-                Divider()
-                TakesStrip(model: model)
             }
-            .frame(minWidth: 520)
-            .background(StudioTheme.workspace)
         }
         .frame(minWidth: 820, minHeight: 620)
-        .font(.system(size: 12))
-        .foregroundStyle(StudioTheme.text)
-        .tint(StudioTheme.accent)
-        .controlSize(.small)
-        .background(StudioTheme.workspace)
-        .background(StudioWindowChrome())
-        .preferredColorScheme(.dark)
+        .font(.system(size: 12)).foregroundStyle(StudioTheme.text).tint(StudioTheme.accent).controlSize(.small)
+        .background(StudioTheme.paper).background(StudioWindowChrome()).preferredColorScheme(.dark)
         .sheet(isPresented: $model.showRecordings) { RecordingsBrowser(model: model) }
         .sheet(isPresented: $model.showStudioSettings) { StudioSettingsView(model: model) }
     }
 }
 
-// MARK: - Banner
-
 struct BannerView: View {
-    let model: AppModel
-    let banner: Banner
+    let model: AppModel, banner: Banner
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                .foregroundStyle(banner.isError ? .yellow : .blue)
-            Text(banner.message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(banner.isError ? StudioTheme.recordRed : StudioTheme.accent)
+            Text(banner.message).font(.system(size: 12)).foregroundStyle(StudioTheme.text).fixedSize(horizontal: false, vertical: true)
             Spacer()
             ForEach(banner.actions, id: \.self) { a in
-                Button(title(a)) { model.perform(a) }
+                Button(title(a)) { model.perform(a) }.buttonStyle(StudioButtonStyle())
             }
-            Button { model.banner = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Dismiss")
+            Button { model.banner = nil } label: {
+                Image(systemName: "xmark").font(.system(size: 11, weight: .medium)).foregroundStyle(StudioTheme.secondary)
+            }.buttonStyle(.borderless)
         }
-        .padding(10)
-        .background(banner.isError ? Color.red.opacity(0.18) : Color.blue.opacity(0.15))
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(banner.isError ? StudioTheme.recordRed.opacity(0.10) : StudioTheme.accentSoft.opacity(0.7))
     }
-    func title(_ a: BannerAction) -> String {
+
+    private func title(_ a: BannerAction) -> String {
         switch a {
         case .openCameraSettings: return "Camera Settings…"
         case .openMicrophoneSettings: return "Microphone Settings…"
         case .reconnect: return "Reconnect"
         case .chooseFolder: return "Choose Folder…"
-        case .downloadSpeech: return "Enable Speech Model"
+        case .downloadSpeech: return "Enable Voice"
         case .dismiss: return "OK"
         }
     }
 }
 
-// MARK: - Recording bar
-
 struct RecordingBar: View {
     @Bindable var model: AppModel
+
     var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(model.scriptFileName ?? "Untitled script").font(.system(size: 11)).foregroundStyle(StudioTheme.secondary).lineLimit(1)
-                Text("Recording studio").font(.system(size: 20, weight: .semibold))
+        let readinessProblem = model.captureReadinessProblem()
+        let canToggle: Bool = {
+            switch model.takes.state {
+            case .recording, .countdown: return true
+            case .preparing, .stopping: return false
+            default: return readinessProblem == nil
             }
-            Spacer(minLength: 12)
-            stateView.font(.system(size: 11))
-            Button { model.toggleRecording() } label: {
-                Label(recordTitle, systemImage: recordIcon)
-                    .frame(minWidth: 98)
-                    .padding(.vertical, 2)
-            }
-            .buttonStyle(StudioButtonStyle(prominent: true, destructive: model.takes.state.isRecording))
-            .disabled(isTransitioning)
-            .help("Start/stop recording (⇧⌘R)")
-            .accessibilityLabel(recordTitle)
+        }()
+        HStack(spacing: 10) {
             Menu {
-                Toggle("3-second countdown", isOn: $model.settings.countdownEnabled).disabled(model.takes.state.isBusy)
-                Toggle("Show camera preview", isOn: Binding(get: { !model.settings.previewHidden }, set: { model.settings.previewHidden = !$0 }))
+                Button("Open Script…") { model.openScript() }.disabled(model.takes.state.isBusy)
+                Button("Recordings…") { model.openRecordings() }.disabled(model.takes.state.isBusy)
                 Divider()
-                Button("Studio settings…") { model.showStudioSettings = true }
-            } label: { Image(systemName: "ellipsis").font(.system(size: 15)).foregroundStyle(StudioTheme.secondary) }
-            .menuStyle(.borderlessButton).frame(width: 20).help("Studio options")
+                Button(model.placementMode ? "Finish Phone Alignment" : "Align Phone…") { model.placementMode.toggle() }
+                Button(model.settings.previewHidden ? "Show Studio Rail" : "Hide Studio Rail") { model.settings.previewHidden.toggle() }
+                Divider()
+                Button("Settings…") { model.showStudioSettings = true }.disabled(model.takes.state.isBusy)
+            } label: {
+                Label {
+                    Text(model.scriptFileName ?? "Untitled script")
+                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(StudioTheme.text)
+                        .lineLimit(1).truncationMode(.middle)
+                } icon: {
+                    Image(systemName: "sidebar.left").font(.system(size: 13)).foregroundStyle(StudioTheme.secondary)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 260, alignment: .leading)
+            .tint(StudioTheme.text)
+            .help("Script and studio menu")
+
+            Spacer(minLength: 10)
+
+            statusView(readinessProblem: readinessProblem)
+
+            Button { model.settings.countdownEnabled.toggle() } label: {
+                Label(model.settings.countdownEnabled ? "3s" : "Off", systemImage: "timer")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+            }
+            .buttonStyle(StudioButtonStyle())
+            .disabled(model.takes.state.isBusy)
+            .help("Toggle 3-second countdown before recording")
+
+            if model.promptMode == .manual {
+                Button { model.settings.promptVisible.toggle() } label: {
+                    Label(model.settings.promptVisible ? "Hide Prompt" : "Show Prompt",
+                          systemImage: model.settings.promptVisible ? "rectangle.inset.filled" : "rectangle")
+                }
+                .buttonStyle(StudioButtonStyle())
+                .help("Show or hide floating prompt (⇧⌘T)")
+            } else {
+                Button {
+                    if !model.promptRunning && !model.settings.promptVisible { model.settings.promptVisible = true }
+                    model.toggleTracking()
+                } label: {
+                    Label(model.promptRunning ? "Pause" : "Rehearse",
+                          systemImage: model.promptRunning ? "pause.fill" : "play.fill")
+                }
+                .buttonStyle(StudioButtonStyle())
+                .help(model.promptRunning ? "Pause prompt (Space)" : "Rehearse script in floating prompt (Space)")
+            }
+
+            Button { model.toggleRecording() } label: {
+                HStack(spacing: 7) {
+                    recordGlyph
+                    Text(recordTitle)
+                }
+                .frame(minWidth: 68)
+            }
+            .buttonStyle(StudioButtonStyle(prominent: true, destructive: true))
+            .disabled(!canToggle)
+            .help(readinessProblem ?? "Start or stop recording (⇧⌘R)")
         }
-        .padding(.horizontal, 24).padding(.vertical, 20)
+        .padding(.horizontal, 18)
+        .frame(height: 56)
+        .background(StudioTheme.bar)
     }
 
-    private var isTransitioning: Bool {
-        switch model.takes.state { case .preparing, .stopping: return true; default: return false }
-    }
-    private var recordIcon: String {
+    @ViewBuilder private var recordGlyph: some View {
         switch model.takes.state {
-        case .recording: return "stop.fill"
-        case .countdown: return "xmark"
-        default: return "record.circle"
+        case .recording: RoundedRectangle(cornerRadius: 2).fill(Color.white).frame(width: 9, height: 9)
+        case .countdown: Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+        default: Circle().fill(Color.white).frame(width: 9, height: 9)
         }
     }
+
     private var recordTitle: String {
         switch model.takes.state {
-        case .recording: return "Stop Recording"
-        case .countdown: return "Cancel Countdown"
+        case .recording: return "Stop"
+        case .countdown: return "Cancel"
         case .preparing: return "Preparing…"
         case .stopping: return "Saving…"
         default: return "Record"
         }
     }
 
-    @ViewBuilder private var stateView: some View {
+    @ViewBuilder private func statusView(readinessProblem: String?) -> some View {
         switch model.takes.state {
         case .recording(let start):
             TimelineView(.periodic(from: .now, by: 0.25)) { ctx in
                 HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 6, height: 6)
-                    Text("RECORDING  \(formatDuration(ctx.date.timeIntervalSince(start)))")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.red)
+                    Circle().fill(StudioTheme.recordRed).frame(width: 7, height: 7)
+                    Text("REC \(formatDuration(ctx.date.timeIntervalSince(start)))")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(StudioTheme.recordRed)
                 }
             }
-            .accessibilityLabel("Recording in progress")
         case .countdown(let n):
-            Text("Starting in \(n)… (Esc cancels)").font(.headline).foregroundStyle(.orange)
-        case .preparing: ProgressView().controlSize(.small); Text("Checking camera, microphone and folder…").foregroundStyle(.secondary)
-        case .stopping: ProgressView().controlSize(.small); Text("Finalizing the movie file…").foregroundStyle(.secondary)
+            Text("Starting in \(n)…").font(.system(size: 12, weight: .semibold)).foregroundStyle(StudioTheme.warning)
+        case .preparing:
+            HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Checking inputs…").foregroundStyle(StudioTheme.secondary) }
+                .font(.system(size: 11.5))
+        case .stopping:
+            HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Saving…").foregroundStyle(StudioTheme.secondary) }
+                .font(.system(size: 11.5))
         case .saved(let take):
-            Label("Take saved", systemImage: "checkmark.circle").foregroundStyle(StudioTheme.secondary).lineLimit(1).help(take.fileName)
+            Label("Saved · \(formatDuration(take.duration))", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(StudioTheme.successText).lineLimit(1)
         case .failed(let msg, _):
-            Label(msg, systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red).lineLimit(2).help(msg)
+            Label(msg, systemImage: "exclamationmark.octagon.fill")
+                .font(.system(size: 11.5)).foregroundStyle(StudioTheme.recordRed).lineLimit(1).help(msg)
         case .idle:
-            Text(model.cameraHealth.isLive ? "Ready to record" : model.cameraHealth.label).foregroundStyle(StudioTheme.secondary).lineLimit(1)
+            HStack(spacing: 8) {
+                switch model.scriptSaveState {
+                case .saved:
+                    Text("Saved on Mac").font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                case .saving:
+                    HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Saving…") }
+                        .font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                case .failed(let msg):
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(StudioTheme.warning)
+                        Text("Couldn’t save").foregroundStyle(StudioTheme.warning).help(msg)
+                        Button("Retry") { model.saveScriptAsync() }.buttonStyle(.borderless).foregroundStyle(StudioTheme.accent)
+                    }.font(.system(size: 11.5))
+                }
+                if let problem = readinessProblem {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.circle")
+                        Text(shortReadinessLabel).lineLimit(1)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(StudioTheme.warning)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .help(problem)
+                }
+            }
         }
     }
-}
 
-// MARK: - Preview
+    private var shortReadinessLabel: String {
+        if model.captureDisabled { return "Capture off" }
+        if model.cameraAuth != .authorized { return "Allow camera" }
+        if model.micAuth != .authorized { return "Allow mic" }
+        if model.settings.cameraID == nil || model.selectedCameraMissing { return "Choose camera" }
+        switch model.cameraHealth {
+        case .live: break
+        case .starting: return "Starting camera"
+        case .stalled: return "Camera stalled"
+        case .suspended: return "Camera paused"
+        case .inUse: return "Camera in use"
+        default: return "Camera offline"
+        }
+        if model.settings.microphoneID == nil || model.selectedMicrophoneMissing { return "Choose mic" }
+        if model.audioMeter.micHealth == .noInput { return "Waiting for mic" }
+        return "Not ready"
+    }
+}
 
 struct PreviewPane: View {
     @Bindable var model: AppModel
     var body: some View {
         ZStack {
-            Color.black
-            if !model.captureDisabled {
-                CameraPreview(session: model.capture.session, mirrored: model.settings.previewMirrored)
+            Color(red: 0.075, green: 0.082, blue: 0.102)
+            if !model.captureDisabled { CameraPreview(session: model.capture.session, mirrored: model.settings.previewMirrored) }
+            if model.settings.showFramingGuides && model.cameraHealth.isLive && !model.takes.state.isRecording {
+                FramingGuides(aspect: model.videoAspect)
             }
-            if model.settings.showFramingGuides { FramingGuides(aspect: videoAspect) }
+            if model.settings.showFramingCoach && model.cameraHealth.isLive && !model.takes.state.isRecording {
+                FramingCoachOverlay(monitor: model.framing, pillAlignment: .top)
+            }
             if !model.cameraHealth.isLive {
-                Color.black.opacity(0.65)
-                VStack(spacing: 8) {
-                    Image(systemName: "video.slash").font(.largeTitle)
-                    Text(model.cameraHealth.label).font(.headline)
-                    Text(guidance).font(.callout).multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 420)
-                    if !model.captureDisabled { Button("Reconnect") { model.reconnect() }.disabled(model.inputsLocked) }
-                }
-                .padding()
+                Color.black.opacity(0.42)
+                VStack(spacing: 6) {
+                    Image(systemName: "video.slash").font(.system(size: 20, weight: .regular)).foregroundStyle(.white.opacity(0.85))
+                    Text(model.cameraHealth.label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white)
+                    Text(guidance).font(.system(size: 11)).multilineTextAlignment(.center)
+                        .foregroundStyle(.white.opacity(0.68)).frame(maxWidth: 260)
+                    if !model.captureDisabled {
+                        Button("Reconnect") { model.reconnect() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.22)))
+                            .disabled(model.inputsLocked)
+                            .padding(.top, 2)
+                    }
+                }.padding(14)
             }
         }
-        .overlay(alignment: .topLeading) {
-            HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Circle().fill(model.cameraHealth.isLive ? Color.green : Color.orange).frame(width: 5, height: 5)
-                    Text(model.cameraHealth.isLive ? "LIVE PREVIEW" : "CAMERA").font(.system(size: 9, weight: .medium)).tracking(0.7)
-                }.padding(.horizontal, 9).padding(.vertical, 6).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
-            }
-            .padding(12)
-        }
-        .overlay(alignment: .bottomTrailing) {
-            HStack {
-                StudioIconToggle(title: "Mirror", icon: "arrow.left.and.right.righttriangle.left.righttriangle.right", isOn: $model.settings.previewMirrored)
-                    .help("Mirror the preview only; recordings are unchanged")
-                StudioIconToggle(title: "Grid", icon: "grid", isOn: $model.settings.showFramingGuides)
-                    .help("Rule-of-thirds framing grid; preview only")
-            }
-            .padding(12)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(StudioTheme.border))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(StudioTheme.border))
         .accessibilityElement(children: .contain)
-    }
-
-    var videoAspect: CGFloat {
-        let parts = model.videoFormatText.split(separator: " ").first?.split(separator: "×").compactMap { Double($0) } ?? []
-        return parts.count == 2 && parts[1] > 0 ? CGFloat(parts[0] / parts[1]) : 16.0 / 9.0
     }
 
     private var guidance: String {
         switch model.cameraHealth {
-        case .missing, .noneSelected:
-            return "Bring the iPhone close to the Mac, lock it in landscape on the tripod with its rear camera facing you, and make sure both use the same Apple Account with Wi-Fi and Bluetooth on (or connect a USB cable). Then choose it under Camera."
-        case .stalled, .suspended:
-            return "The iPhone may have been moved, locked, picked up, or taken a call. Put it back on the stand and choose Reconnect."
-        case .inUse: return "Quit the other app that is using the camera (for example Photo Booth or FaceTime), then choose Reconnect."
-        case .denied: return "Open System Settings › Privacy & Security › Camera and allow LensPrompt."
+        case .missing, .noneSelected: return "Bring your iPhone close in landscape (or connect USB), then pick it above."
+        case .stalled, .suspended: return "The iPhone may have moved, locked, or taken a call. Return it to the stand and reconnect."
+        case .inUse: return "Quit the other app using the camera, then choose Reconnect."
+        case .denied: return "Open System Settings › Privacy & Security › Camera and allow iPhonePrompt."
         case .disabled: return "Relaunch without --no-capture to use the camera."
         default: return ""
         }
     }
 }
 
-// MARK: - Script editor
-
 struct ScriptEditorPane: View {
     @Bindable var model: AppModel
+    var wide = true
+    @AppStorage("manuscriptUseSerif") private var useSerif = true
+    @AppStorage("manuscriptFontSize") private var editorFontSize: Double = 19
+
+    private var locked: Bool { model.takes.state.isBusy }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "text.alignleft").foregroundStyle(StudioTheme.secondary)
-                Text("Script").font(.system(size: 13, weight: .medium))
-                if let name = model.scriptFileName { Text(name).foregroundStyle(StudioTheme.secondary).lineLimit(1) }
-                Spacer()
-                let _ = model.documentVersion
-                Text("\(model.document.wordCount) words").font(.system(size: 10, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
-                Button { model.openScript() } label: { Label("Open", systemImage: "arrow.up.doc") }
-                    .buttonStyle(StudioButtonStyle()).help("Open script (⌘O)")
-            }.padding(.horizontal, 24).padding(.top, 16).padding(.bottom, 12)
-            TextEditor(text: $model.scriptText)
-                .font(.system(size: 15, weight: .regular)).lineSpacing(7)
-                .foregroundStyle(StudioTheme.text)
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, 22).padding(.vertical, 8)
-                .frame(maxWidth: 900)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityLabel("Script editor")
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark").font(.system(size: 9))
-                Text("Saved locally").font(.system(size: 10))
-                Spacer()
-                Text("UTF-8 · Plain text").font(.system(size: 10))
-            }.foregroundStyle(StudioTheme.secondary).padding(.horizontal, 24).padding(.vertical, 10)
-        }.background(StudioTheme.workspace)
+        let _ = model.documentVersion
+        let hPad: CGFloat = wide ? 46 : 24
+
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("SCRIPT")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .tracking(1.2)
+                        .foregroundStyle(StudioTheme.secondary)
+                    if locked {
+                        Label("Locked while recording", systemImage: "lock.fill")
+                            .font(.system(size: 10, weight: .medium)).foregroundStyle(StudioTheme.warning)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    Spacer(minLength: 8)
+                    Text(formatWordCountAndDuration(words: model.document.wordCount))
+                        .font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                    if model.settings.previewHidden {
+                        Button("Show studio rail") { model.settings.previewHidden = false }
+                            .buttonStyle(StudioButtonStyle())
+                    }
+                    Button { model.openScript() } label: {
+                        Text("Open…").font(.system(size: 11.5, weight: .medium)).foregroundStyle(StudioTheme.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(locked)
+                    .help("Open script file (⌘O)")
+                }
+                .padding(.top, 26).padding(.bottom, 16)
+
+                TextEditor(text: $model.scriptText)
+                    .font(.system(size: editorFontSize, design: useSerif ? .serif : .default))
+                    .lineSpacing(8)
+                    .foregroundStyle(StudioTheme.text)
+                    .scrollContentBackground(.hidden)
+                    .disabled(locked).opacity(locked ? 0.72 : 1)
+                    .padding(.horizontal, -5)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("Script editor")
+
+                HStack(spacing: 12) {
+                    Menu {
+                        Button { useSerif = true } label: {
+                            if useSerif { Label("Serif (New York)", systemImage: "checkmark") } else { Text("Serif (New York)") }
+                        }
+                        Button { useSerif = false } label: {
+                            if !useSerif { Label("Sans (SF Pro)", systemImage: "checkmark") } else { Text("Sans (SF Pro)") }
+                        }
+                        Divider()
+                        ForEach([16.0, 19.0, 22.0], id: \.self) { size in
+                            Button { editorFontSize = size } label: {
+                                let title = "\(Int(size)) pt"
+                                if Int(editorFontSize) == Int(size) { Label(title, systemImage: "checkmark") } else { Text(title) }
+                            }
+                        }
+                    } label: {
+                        Text("Aa   \(useSerif ? "Serif" : "Sans") · \(Int(editorFontSize)) pt")
+                            .font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(StudioTheme.secondary)
+                    .help("Draft typography (does not change floating teleprompter size)")
+
+                    Spacer(minLength: 8)
+                    ScriptCueControls(model: model, progress: model.promptProgress, locked: locked)
+                }
+                .padding(.top, 10).padding(.bottom, 16)
+            }
+            .padding(.horizontal, hPad)
+            .frame(maxWidth: 720 + hPad * 2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(StudioTheme.paper)
     }
 }
 
-// MARK: - Takes
+/// Observes ONLY `PromptProgressState` so scrolling never invalidates `TextEditor`.
+private struct ScriptCueControls: View {
+    let model: AppModel
+    let progress: PromptProgressState
+    let locked: Bool
 
-struct TakesStrip: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        HStack(spacing: 10) {
-            if let take = model.takes.takes.first {
-                Image(systemName: take.status == .complete ? "film" : "exclamationmark.triangle").foregroundStyle(take.status == .complete ? Color.secondary : Color.yellow)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(take.fileName).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                    Text("\(formatDuration(take.duration)) · \(statusText(take)) · saved in \(take.fileURL.deletingLastPathComponent().lastPathComponent)")
-                        .font(.system(size: 10)).foregroundStyle(StudioTheme.secondary).lineLimit(1)
-                }
-                Spacer()
-                Button("Preview", systemImage: "play") { PlayerWindows.open(take.fileURL) }.disabled(!exists(take))
-                Button { NSWorkspace.shared.activateFileViewerSelecting([take.fileURL]) } label: { Image(systemName: "folder") }.help("Reveal in Finder").disabled(!exists(take))
-                if case .saved = model.takes.state { Button("Another Take") { model.anotherTake() } }
-                if case .failed = model.takes.state { Button("Another Take") { model.anotherTake() } }
-            } else {
-                Text("No takes yet. Recordings are saved to \(model.outputFolder.path).").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-            Button("Recordings…") { model.openRecordings() }
-        }
-        .padding(.horizontal, 24).padding(.vertical, 12)
-        .buttonStyle(StudioButtonStyle())
-        .background(StudioTheme.surface)
+    private func activeScriptTextView() -> NSTextView? {
+        guard !locked, let tv = NSApp.keyWindow?.firstResponder as? NSTextView,
+              tv.isEditable, !tv.isFieldEditor else { return nil }
+        return tv
     }
 
-    func exists(_ t: TakeRecord) -> Bool { FileManager.default.fileExists(atPath: t.fileURL.path) }
+    var body: some View {
+        HStack(spacing: 12) {
+            if !progress.isAtStart {
+                Button { model.resetToStart() } label: {
+                    Label("Back to start", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 11.5)).foregroundStyle(StudioTheme.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Reset floating teleprompter to script start")
+            }
+
+            if !progress.paragraphs.isEmpty {
+                Menu {
+                    Button("Cue at cursor") {
+                        if let tv = activeScriptTextView() { model.jumpToCharacterOffset(tv.selectedRange().location) }
+                    }.disabled(activeScriptTextView() == nil)
+                    Divider()
+                    ForEach(progress.paragraphs) { para in
+                        Button {
+                            model.jumpToCharacterOffset(para.utf16Start)
+                        } label: {
+                            let label = "\(para.id). \(para.preview)"
+                            if para.id == progress.activeParagraph { Label(label, systemImage: "checkmark") } else { Text(label) }
+                        }
+                    }
+                } label: {
+                    Text("Paragraph \(progress.activeParagraph) of \(progress.paragraphs.count)")
+                        .font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                }
+                .menuStyle(.borderlessButton).fixedSize().tint(StudioTheme.secondary)
+                .help("Jump the floating teleprompter to a paragraph or cursor")
+            }
+        }
+    }
+}
+
+func formatWordCountAndDuration(words: Int) -> String {
+    guard words > 0 else { return "0 words" }
+    let seconds = Int((Double(words) / 140.0 * 60.0).rounded())
+    let duration: String
+    if seconds < 5 { duration = "< 5 sec" }
+    else if seconds < 60 { duration = "\(seconds) sec" }
+    else if seconds % 60 == 0 { duration = "\(seconds / 60) min" }
+    else { duration = "\(seconds / 60) min \(seconds % 60) sec" }
+    return "\(words) \(words == 1 ? "word" : "words") · \(duration)"
 }
 
 func statusText(_ t: TakeRecord) -> String {
-    switch t.status {
-    case .complete: return "complete"
-    case .interrupted: return "interrupted — \(t.note ?? "")"
-    case .incomplete: return "incomplete, may not play"
-    }
+    switch t.status { case .complete: return "complete"; case .interrupted: return "interrupted"; case .incomplete: return "may be incomplete" }
 }
 
 @MainActor
 enum PlayerWindows {
-    private static var windows: [NSWindow] = []
+    private struct Entry { let window: NSWindow; let player: AVPlayer; let observer: NSObjectProtocol }
+    private static var entries: [Entry] = []
+
     static func open(_ url: URL) {
-        let player = AVPlayer(url: url)
-        let view = AVPlayerView()
-        view.player = player
-        view.controlsStyle = .floating
+        pauseAll()
+        let player = AVPlayer(url: url), view = AVPlayerView()
+        view.player = player; view.controlsStyle = .floating
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540),
                          styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = url.lastPathComponent
-        w.contentView = view
-        w.isReleasedWhenClosed = false
-        w.center()
-        w.makeKeyAndOrderFront(nil)
-        windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+        w.title = url.lastPathComponent; w.contentView = view; w.isReleasedWhenClosed = false; w.center(); w.makeKeyAndOrderFront(nil)
+        let token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
             MainActor.assumeIsolated {
-                player.pause()
-                windows.removeAll { $0 === w }
+                player.pause(); player.replaceCurrentItem(with: nil)
+                if let idx = entries.firstIndex(where: { $0.window === w }) {
+                    NotificationCenter.default.removeObserver(entries[idx].observer)
+                    entries.remove(at: idx)
+                }
             }
         }
+        entries.append(Entry(window: w, player: player, observer: token))
         player.play()
     }
+
+    static func pauseAll() { entries.forEach { $0.player.pause() } }
+    static func contains(_ window: NSWindow) -> Bool { entries.contains { $0.window === window } }
 }

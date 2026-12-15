@@ -8,7 +8,6 @@ struct DeviceInfo: Identifiable, Hashable {
     let id: String          // AVCaptureDevice.uniqueID
     let name: String
     let isContinuityCamera: Bool
-    let modelID: String
 }
 
 enum CaptureEvent {
@@ -34,13 +33,21 @@ final class MediaStats: @unchecked Sendable {
     private var _rms: Float = AudioLevels.floorDB
     private var _peak: Float = AudioLevels.floorDB
 
-    func video(_ t: CFTimeInterval, dims: CMVideoDimensions?) { lock.lock(); _lastVideo = t; if let dims { _videoDims = dims }; lock.unlock() }
+    func video(_ t: CFTimeInterval, dims: CMVideoDimensions?) {
+        lock.lock(); _lastVideo = t; if let dims { _videoDims = dims }; lock.unlock()
+    }
     func audio(_ t: CFTimeInterval, format: CMAudioFormatDescription?, rms: Float, peak: Float) {
         lock.lock(); _lastAudio = t; _audioFormat = format ?? _audioFormat; _rms = rms; _peak = peak; lock.unlock()
     }
-    func reset() { lock.lock(); _lastVideo = 0; _lastAudio = 0; _videoDims = nil; _audioFormat = nil; lock.unlock() }
-    func resetAudio() { lock.lock(); _lastAudio = 0; _audioFormat = nil; _rms = AudioLevels.floorDB; _peak = AudioLevels.floorDB; lock.unlock() }
-    func resetVideo() { lock.lock(); _lastVideo = 0; _videoDims = nil; lock.unlock() }
+    func reset() {
+        lock.lock(); _lastVideo = 0; _lastAudio = 0; _videoDims = nil; _audioFormat = nil; lock.unlock()
+    }
+    func resetAudio() {
+        lock.lock(); _lastAudio = 0; _audioFormat = nil; _rms = AudioLevels.floorDB; _peak = AudioLevels.floorDB; lock.unlock()
+    }
+    func resetVideo() {
+        lock.lock(); _lastVideo = 0; _videoDims = nil; lock.unlock()
+    }
     var snapshot: (lastVideo: CFTimeInterval, lastAudio: CFTimeInterval, dims: CMVideoDimensions?, audioFormat: CMAudioFormatDescription?, rms: Float, peak: Float) {
         lock.lock(); defer { lock.unlock() }
         return (_lastVideo, _lastAudio, _videoDims, _audioFormat, _rms, _peak)
@@ -55,6 +62,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
                             AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     let stats = MediaStats()
+    let framing = FramingMonitor()
     private let sessionQueue = DispatchQueue(label: "LensPrompt.session")
     let dataQueue = DispatchQueue(label: "LensPrompt.media", qos: .userInteractive)
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -67,14 +75,25 @@ final class CaptureService: NSObject, @unchecked Sendable,
     /// Called on main for session/device events.
     var onEvent: ((CaptureEvent) -> Void)?
 
+    // Lock-protected atomic writer reference so @MainActor never blocks behind live video encoding.
+    private let writerLock = NSLock()
+    private var _writer: MovieWriter?
+
     // Data-queue-owned state.
-    private var writer: MovieWriter?
     private var reportedAudioDecodeFailure = false
     private var speechTap: ((AVAudioPCMBuffer) -> Void)?
 
-    private(set) var currentCamera: AVCaptureDevice?
-    private(set) var currentMicrophone: AVCaptureDevice?
-    private(set) var frameRate: Double = 30
+    // Lock-protected device/format metadata written on sessionQueue and read from main.
+    private let stateLock = NSLock()
+    private var _currentCamera: AVCaptureDevice?
+    private var _currentMicrophone: AVCaptureDevice?
+    private var _frameRate: Double = 30
+    private var _videoDimensions: CMVideoDimensions?
+
+    var currentCamera: AVCaptureDevice? { stateLock.withLock { _currentCamera } }
+    var currentMicrophone: AVCaptureDevice? { stateLock.withLock { _currentMicrophone } }
+    var frameRate: Double { stateLock.withLock { _frameRate } }
+    var videoDimensions: CMVideoDimensions? { stats.snapshot.dims ?? stateLock.withLock { _videoDimensions } }
 
     override init() {
         super.init()
@@ -94,7 +113,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
     static func cameras() -> [DeviceInfo] {
         let s = AVCaptureDevice.DiscoverySession(deviceTypes: [.continuityCamera, .external, .builtInWideAngleCamera],
                                                  mediaType: .video, position: .unspecified)
-        return s.devices.map { DeviceInfo(id: $0.uniqueID, name: $0.localizedName, isContinuityCamera: $0.isContinuityCamera, modelID: $0.modelID) }
+        return s.devices.map { DeviceInfo(id: $0.uniqueID, name: $0.localizedName, isContinuityCamera: $0.isContinuityCamera) }
             .sorted { ($0.isContinuityCamera ? 0 : 1, $0.name) < ($1.isContinuityCamera ? 0 : 1, $1.name) }
     }
 
@@ -102,7 +121,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
         let s = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified)
         var seen = Set<String>()
         return s.devices.filter { seen.insert($0.uniqueID).inserted }
-            .map { DeviceInfo(id: $0.uniqueID, name: $0.localizedName, isContinuityCamera: false, modelID: $0.modelID) }
+            .map { DeviceInfo(id: $0.uniqueID, name: $0.localizedName, isContinuityCamera: false) }
             .sorted { $0.name < $1.name }
     }
 
@@ -148,8 +167,9 @@ final class CaptureService: NSObject, @unchecked Sendable,
         if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if !session.outputs.contains(audioOutput), session.canAddOutput(audioOutput) { session.addOutput(audioOutput) }
 
+        var chosenDims: CMVideoDimensions?
         if let device = videoInput?.device {
-            (formatText, note) = applyPreferredFormat(device)
+            (formatText, note, chosenDims) = applyPreferredFormat(device)
         }
         // The saved video is never mirrored, whatever the preview shows.
         if let c = videoOutput.connection(with: .video), c.isVideoMirroringSupported {
@@ -158,9 +178,14 @@ final class CaptureService: NSObject, @unchecked Sendable,
         }
         session.commitConfiguration()
 
-        currentCamera = videoInput?.device
-        currentMicrophone = audioInput?.device
-        observeDeviceState()
+        let cam = videoInput?.device
+        let mic = audioInput?.device
+        stateLock.withLock {
+            _currentCamera = cam
+            _currentMicrophone = mic
+            _videoDimensions = chosenDims
+        }
+        observeDeviceState(cam)
         if !session.isRunning && (videoInput != nil || audioInput != nil) { session.startRunning() }
         if session.isRunning && videoInput == nil && audioInput == nil { session.stopRunning() }
         let fmt = formatText, n = note, f = failure
@@ -171,7 +196,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
     }
 
     /// Selects 1920×1080 at 30 fps when the device offers it, otherwise the closest format.
-    private func applyPreferredFormat(_ device: AVCaptureDevice) -> (String, String?) {
+    private func applyPreferredFormat(_ device: AVCaptureDevice) -> (String, String?, CMVideoDimensions?) {
         let formats = device.formats
         let candidates: [FormatCandidate] = formats.enumerated().map { i, f in
             let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
@@ -179,7 +204,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
             let minR = f.videoSupportedFrameRateRanges.map(\.minFrameRate).min() ?? 0
             return FormatCandidate(index: i, width: Int(d.width), height: Int(d.height), maxFrameRate: maxR, minFrameRate: minR)
         }
-        guard let choice = FormatChooser.choose(candidates) else { return ("No video formats reported", nil) }
+        guard let choice = FormatChooser.choose(candidates) else { return ("No video formats reported", nil, nil) }
         let fps = FormatChooser.frameRate(for: choice)
         do {
             try device.lockForConfiguration()
@@ -191,39 +216,54 @@ final class CaptureService: NSObject, @unchecked Sendable,
             }
             device.unlockForConfiguration()
         } catch {
-            return ("Format could not be set: \(error.localizedDescription)", nil)
+            return ("Format could not be set: \(error.localizedDescription)", nil, nil)
         }
-        frameRate = fps
+        stateLock.withLock { _frameRate = fps }
         let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         let text = "\(d.width)×\(d.height) @ \(Int(fps.rounded())) fps"
         let note = (choice.width == 1920 && choice.height == 1080 && fps == 30) ? nil
             : "1920×1080 at 30 fps is not offered by this camera; using the closest available format."
-        return (text, note)
+        return (text, note, d)
     }
 
     func stopRunning() { sessionQueue.async { [session] in if session.isRunning { session.stopRunning() } } }
 
-    var isRunning: Bool { session.isRunning }
-
     // MARK: Writer / speech plumbing (data queue)
 
-    func installWriter(_ w: MovieWriter?) { dataQueue.sync { writer = w } }
+    func installWriter(_ w: MovieWriter?) { writerLock.withLock { _writer = w } }
+    func clearWriter(ifSameAs w: MovieWriter) { writerLock.withLock { if _writer === w { _writer = nil } } }
     func onDataQueue(_ block: @escaping () -> Void) { dataQueue.async(execute: block) }
     func setSpeechTap(_ tap: ((AVAudioPCMBuffer) -> Void)?) { dataQueue.async { [weak self] in self?.speechTap = tap } }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = CACurrentMediaTime()
+        let activeWriter = writerLock.withLock { _writer }
         if output === videoOutput {
             var dims: CMVideoDimensions?
             if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 dims = CMVideoDimensions(width: Int32(CVPixelBufferGetWidth(pb)), height: Int32(CVPixelBufferGetHeight(pb)))
             }
             stats.video(now, dims: dims)
-            writer?.appendVideo(sampleBuffer)
+            activeWriter?.appendVideo(sampleBuffer)
+            framing.process(sampleBuffer: sampleBuffer)
         } else if output === audioOutput {
-            writer?.appendAudio(sampleBuffer)
+            activeWriter?.appendAudio(sampleBuffer)
             let fmt = CMSampleBufferGetFormatDescription(sampleBuffer)
-            guard let pcm = CaptureAudio.pcmBuffer(sampleBuffer), let levels = CaptureAudio.levels(pcm) else {
+            let levels: LevelSample?
+            let pcmForSpeech: AVAudioPCMBuffer?
+            if speechTap != nil {
+                if let pcm = CaptureAudio.pcmBuffer(sampleBuffer) {
+                    levels = CaptureAudio.levels(pcm)
+                    pcmForSpeech = pcm
+                } else {
+                    levels = nil
+                    pcmForSpeech = nil
+                }
+            } else {
+                levels = CaptureAudio.levels(from: sampleBuffer)
+                pcmForSpeech = nil
+            }
+            guard let levels else {
                 // A decode failure is not silence. Don't update the meter with invented zeroes.
                 if !reportedAudioDecodeFailure {
                     reportedAudioDecodeFailure = true
@@ -233,7 +273,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
             }
             reportedAudioDecodeFailure = false
             stats.audio(now, format: fmt, rms: levels.rms, peak: levels.peak)
-            speechTap?(pcm)
+            if let pcm = pcmForSpeech { speechTap?(pcm) }
         }
     }
 
@@ -262,9 +302,9 @@ final class CaptureService: NSObject, @unchecked Sendable,
         })
     }
 
-    private func observeDeviceState() {
+    private func observeDeviceState(_ cam: AVCaptureDevice?) {
         kvo = []
-        guard let cam = currentCamera else { return }
+        guard let cam else { return }
         let handler: (AVCaptureDevice, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] _, _ in
             DispatchQueue.main.async { self?.onEvent?(.cameraStateChanged) }
         }
@@ -281,6 +321,7 @@ final class CaptureService: NSObject, @unchecked Sendable,
             self.videoInput = nil; self.audioInput = nil
             self.session.commitConfiguration()
             self.stats.reset()
+            self.stateLock.withLock { self._videoDimensions = nil }
             self.configureOnQueue(cameraID: cameraID, microphoneID: microphoneID)
         }
     }

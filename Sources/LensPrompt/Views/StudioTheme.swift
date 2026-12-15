@@ -2,31 +2,88 @@ import SwiftUI
 import AppKit
 
 enum StudioTheme {
-    static let sidebar = Color(red: 0.047, green: 0.047, blue: 0.055)
-    static let workspace = Color(red: 0.071, green: 0.071, blue: 0.082)
-    static let surface = Color(red: 0.095, green: 0.095, blue: 0.110)
-    static let raised = Color(red: 0.125, green: 0.125, blue: 0.145)
-    static let border = Color.white.opacity(0.065)
-    static let text = Color(red: 0.91, green: 0.91, blue: 0.93)
-    static let secondary = Color(red: 0.58, green: 0.58, blue: 0.63)
-    static let accent = Color(red: 0.58, green: 0.55, blue: 0.96)
+    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    static let paper = adaptive(
+        light: NSColor(srgbRed: 0.988, green: 0.984, blue: 0.973, alpha: 1),
+        dark: NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1)
+    )
+    static let bar = adaptive(
+        light: NSColor(srgbRed: 0.965, green: 0.961, blue: 0.949, alpha: 1),
+        dark: NSColor(srgbRed: 0.090, green: 0.098, blue: 0.125, alpha: 1)
+    )
+    static let margin = adaptive(
+        light: NSColor(srgbRed: 0.945, green: 0.945, blue: 0.937, alpha: 1),
+        dark: NSColor(srgbRed: 0.078, green: 0.086, blue: 0.110, alpha: 1)
+    )
+    static let raised = adaptive(
+        light: NSColor(srgbRed: 0.914, green: 0.910, blue: 0.894, alpha: 1),
+        dark: NSColor(srgbRed: 0.133, green: 0.145, blue: 0.176, alpha: 1)
+    )
+    static let border = adaptive(
+        light: NSColor(srgbRed: 0.871, green: 0.867, blue: 0.851, alpha: 1),
+        dark: NSColor(white: 1.0, alpha: 0.095)
+    )
+    static let text = adaptive(
+        light: NSColor(srgbRed: 0.141, green: 0.145, blue: 0.157, alpha: 1),
+        dark: NSColor(srgbRed: 0.953, green: 0.957, blue: 0.969, alpha: 1)
+    )
+    static let secondary = adaptive(
+        light: NSColor(srgbRed: 0.141, green: 0.145, blue: 0.157, alpha: 0.60),
+        dark: NSColor(white: 1.0, alpha: 0.62)
+    )
+    static let accent = adaptive(
+        light: NSColor(srgbRed: 0.125, green: 0.294, blue: 0.600, alpha: 1),
+        dark: NSColor(srgbRed: 0.431, green: 0.631, blue: 1.0, alpha: 1)
+    )
+    static let accentSoft = adaptive(
+        light: NSColor(srgbRed: 0.863, green: 0.910, blue: 1.0, alpha: 1),
+        dark: NSColor(srgbRed: 0.431, green: 0.631, blue: 1.0, alpha: 0.18)
+    )
+    static let recordRed = Color(red: 0.898, green: 0.243, blue: 0.216)
+    static let liveGreen = Color(red: 0.204, green: 0.780, blue: 0.482)
+    static let successText = adaptive(
+        light: NSColor(srgbRed: 0.090, green: 0.480, blue: 0.282, alpha: 1),
+        dark: NSColor(srgbRed: 0.275, green: 0.859, blue: 0.600, alpha: 1)
+    )
+    static let warning = adaptive(
+        light: NSColor(srgbRed: 0.720, green: 0.420, blue: 0.040, alpha: 1),
+        dark: NSColor(srgbRed: 1.0, green: 0.680, blue: 0.260, alpha: 1)
+    )
+    static let amber = Color(red: 0.922, green: 0.741, blue: 0.333)
+    /// Explicit obsidian glass surface for the floating Eyeline teleprompter & video overlays.
+    static let panelSurface = Color(red: 0.067, green: 0.075, blue: 0.098)
 }
 
 struct StudioButtonStyle: ButtonStyle {
-    var prominent = false
-    var destructive = false
+    var prominent = false, destructive = false
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
+
     func makeBody(configuration: Configuration) -> some View {
         let danger = destructive || configuration.role == .destructive
+        let isLight = colorScheme == .light
+        let bg: Color = {
+            if prominent {
+                return (danger ? StudioTheme.recordRed : StudioTheme.accent).opacity(configuration.isPressed ? 0.82 : 1)
+            }
+            if isLight {
+                return configuration.isPressed ? StudioTheme.border : hovering ? StudioTheme.raised : Color.white.opacity(0.82)
+            }
+            return Color.white.opacity(configuration.isPressed ? 0.14 : hovering ? 0.10 : 0.05)
+        }()
         return configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(prominent ? Color.white : danger ? Color.red : StudioTheme.text)
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(prominent ? (danger ? Color.red : StudioTheme.accent).opacity(configuration.isPressed ? 0.7 : 0.9)
-                        : Color.white.opacity(configuration.isPressed ? 0.10 : hovering ? 0.075 : 0.035), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(StudioTheme.border))
-            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.85 : 1)
+            .font(.system(size: 12, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(prominent ? Color.white : danger ? StudioTheme.recordRed : StudioTheme.text)
+            .padding(.horizontal, prominent ? 14 : 11).padding(.vertical, 6)
+            .background(bg, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(prominent ? Color.clear : StudioTheme.border))
+            .opacity(!enabled ? 0.45 : 1)
             .onHover { hovering = $0 }
     }
 }
@@ -34,87 +91,21 @@ struct StudioButtonStyle: ButtonStyle {
 struct StudioWindowChrome: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { ChromeView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
+
     private final class ChromeView: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            window?.titlebarAppearsTransparent = true
-            window?.titleVisibility = .hidden
-            window?.backgroundColor = NSColor(red: 0.071, green: 0.071, blue: 0.082, alpha: 1)
+            window?.appearance = NSAppearance(named: .darkAqua)
+            window?.titlebarAppearsTransparent = true; window?.titleVisibility = .hidden
+            window?.backgroundColor = NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1)
             DispatchQueue.main.async { [weak self] in
                 guard let root = self?.window?.contentView else { return }
-                self?.window?.titleVisibility = .hidden
-                self?.window?.titlebarAppearsTransparent = true
-                func styleScrollers(_ view: NSView) {
-                    if let scroll = view as? NSScrollView {
-                        scroll.scrollerStyle = .overlay
-                        scroll.autohidesScrollers = true
-                    }
-                    view.subviews.forEach(styleScrollers)
+                func style(_ v: NSView) {
+                    if let s = v as? NSScrollView { s.scrollerStyle = .overlay; s.autohidesScrollers = true }
+                    v.subviews.forEach(style)
                 }
-                styleScrollers(root)
+                style(root)
             }
         }
-    }
-}
-
-struct StudioIconToggle: View {
-    let title: String
-    let icon: String
-    @Binding var isOn: Bool
-    var body: some View {
-        Button { isOn.toggle() } label: {
-            Label(title, systemImage: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isOn ? Color.white : Color.white.opacity(0.65))
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(isOn ? StudioTheme.accent.opacity(0.36) : .black.opacity(0.4), in: RoundedRectangle(cornerRadius: 5))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "On" : "Off")
-    }
-}
-
-enum StudioSettingsTab: String, CaseIterable, Identifiable {
-    case teleprompter = "Teleprompter", placement = "Phone placement", recording = "Recording"
-    var id: String { rawValue }
-}
-
-struct StudioSettingsView: View {
-    @Bindable var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Studio settings").font(.system(size: 18, weight: .semibold))
-                    Text("Fine-tune your recording setup.").font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
-                }
-                Spacer()
-                Button("Done") { dismiss() }.buttonStyle(StudioButtonStyle()).keyboardShortcut(.cancelAction)
-            }.padding(24)
-            Picker("Settings", selection: $model.studioSettingsTab) {
-                ForEach(StudioSettingsTab.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 24).padding(.bottom, 16)
-            Divider().overlay(StudioTheme.border)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    switch model.studioSettingsTab {
-                    case .teleprompter:
-                        PromptAppearanceSettings(model: model)
-                        SpeechSection(model: model)
-                    case .placement: PlacementSection(model: model)
-                    case .recording: OutputSection(model: model)
-                    }
-                }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .frame(width: 560, height: model.studioSettingsTab == .placement ? 620 : model.studioSettingsTab == .teleprompter ? 470 : 450)
-        .background(StudioTheme.workspace)
-        .foregroundStyle(StudioTheme.text)
-        .tint(StudioTheme.accent)
-        .controlSize(.small)
-        .buttonStyle(StudioButtonStyle())
-        .preferredColorScheme(.dark)
     }
 }

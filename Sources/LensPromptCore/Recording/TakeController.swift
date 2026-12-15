@@ -101,7 +101,9 @@ public protocol RecordingEngine: AnyObject {
 @MainActor
 @Observable
 public final class TakeController {
-    public private(set) var state: RecordingState = .idle
+    public private(set) var state: RecordingState = .idle {
+        didSet { if state != oldValue { onStateChange?(state) } }
+    }
     public private(set) var takes: [TakeRecord] = []
     public var countdownSeconds = 3
     public var countdownEnabled = true
@@ -109,9 +111,14 @@ public final class TakeController {
     private let engine: RecordingEngine
     private let sleep: @Sendable (Double) async throws -> Void
     private var countdownTask: Task<Void, Never>?
+    private var pendingCancelTask: Task<Void, Never>?
+    private var finalizeTask: Task<Void, Never>?
     private var generation = 0
+    private var preparedGeneration: Int?
     private var activeOffsetMs = 0
 
+    /// Called on every recording state transition.
+    public var onStateChange: ((RecordingState) -> Void)?
     /// Called when a take ends (saved or failed) so the app can persist the take list.
     public var onTakeFinished: ((TakeRecord) -> Void)?
     /// Called when recording actually starts (to start script tracking with the take).
@@ -140,33 +147,74 @@ public final class TakeController {
         let gen = generation
         activeOffsetMs = audioOffsetMs
         state = .preparing
+        let priorCancel = pendingCancelTask
         countdownTask = Task { [weak self] in
             guard let self else { return }
+            await priorCancel?.value
+            guard self.generation == gen, !Task.isCancelled else { return }
             do {
                 let url = try outputURL()
                 try await self.engine.prepare(url: url, audioOffsetMs: audioOffsetMs)
-                guard self.generation == gen else { await self.engine.cancelPrepared(); return }
+                guard self.generation == gen, !Task.isCancelled else {
+                    await self.engine.cancelPrepared()
+                    return
+                }
+                self.preparedGeneration = gen
                 if self.countdownEnabled && self.countdownSeconds > 0 {
                     for n in stride(from: self.countdownSeconds, through: 1, by: -1) {
                         self.state = .countdown(remaining: n)
                         try await self.sleep(1)
                         guard self.generation == gen, !Task.isCancelled else {
-                            await self.engine.cancelPrepared(); return
+                            await self.cancelPreparedIfOwned(gen)
+                            return
                         }
                     }
                 }
                 try await self.engine.start()
-                guard self.generation == gen else { _ = await self.engine.finish(); return }
+                self.preparedGeneration = nil
+                guard self.generation == gen, !Task.isCancelled else {
+                    _ = await self.engine.finish()
+                    return
+                }
                 self.state = .recording(startedAt: Date())
                 self.onRecordingStarted?()
             } catch is CancellationError {
-                await self.engine.cancelPrepared()
+                await self.cancelPreparedIfOwned(gen)
                 if self.generation == gen { self.state = .idle }
             } catch {
-                await self.engine.cancelPrepared()
+                await self.cancelPreparedIfOwned(gen)
                 if self.generation == gen {
                     self.state = .failed(message: error.localizedDescription, partial: nil)
                 }
+            }
+        }
+    }
+
+    private func cancelPreparedIfOwned(_ gen: Int) async {
+        guard preparedGeneration == gen else { return }
+        preparedGeneration = nil
+        await engine.cancelPrepared()
+    }
+
+    private func abortPreparation(nextState: RecordingState) {
+        let gen = generation
+        generation += 1
+        let taskToDrain = countdownTask
+        countdownTask?.cancel()
+        countdownTask = nil
+        state = nextState
+        let prev = pendingCancelTask
+        if preparedGeneration == gen {
+            preparedGeneration = nil
+            pendingCancelTask = Task { [engine] in
+                await prev?.value
+                await engine.cancelPrepared()
+                await taskToDrain?.value
+            }
+        } else if let taskToDrain {
+            pendingCancelTask = Task {
+                await prev?.value
+                await taskToDrain.value
             }
         }
     }
@@ -175,19 +223,21 @@ public final class TakeController {
     public func cancelCountdown() {
         switch state {
         case .preparing, .countdown:
-            generation += 1
-            countdownTask?.cancel()
-            countdownTask = nil
-            state = .idle
-            Task { await engine.cancelPrepared() }
+            abortPreparation(nextState: .idle)
         default: break
         }
     }
 
     public func stop() {
         guard case .recording = state else { return }
+        beginStopping(status: .complete, reason: nil)
+    }
+
+    private func beginStopping(status: TakeStatus, reason: String?) {
         state = .stopping
-        Task { await self.finalize(status: .complete, reason: nil) }
+        finalizeTask = Task { [weak self] in
+            await self?.finalize(status: status, reason: reason)
+        }
     }
 
     /// The engine reports an interruption (camera/mic loss, write error, termination).
@@ -195,13 +245,9 @@ public final class TakeController {
     public func engineFailed(_ message: String) {
         switch state {
         case .recording:
-            state = .stopping
-            Task { await self.finalize(status: .interrupted, reason: message) }
+            beginStopping(status: .interrupted, reason: message)
         case .preparing, .countdown:
-            generation += 1
-            countdownTask?.cancel()
-            state = .failed(message: message, partial: nil)
-            Task { await engine.cancelPrepared() }
+            abortPreparation(nextState: .failed(message: message, partial: nil))
         case .stopping:
             break  // finalize already running; it reports the writer result
         default:
@@ -213,12 +259,15 @@ public final class TakeController {
     public func finishForTermination() async {
         switch state {
         case .recording:
-            state = .stopping
-            await finalize(status: .complete, reason: nil)
+            beginStopping(status: .complete, reason: nil)
+            await finalizeTask?.value
+        case .stopping:
+            await finalizeTask?.value
         case .preparing, .countdown:
             cancelCountdown()
-            await engine.cancelPrepared()
-        default: break
+            await pendingCancelTask?.value
+        default:
+            await pendingCancelTask?.value
         }
     }
 
@@ -230,6 +279,7 @@ public final class TakeController {
     }
 
     private func finalize(status: TakeStatus, reason: String?) async {
+        defer { finalizeTask = nil }
         let result = await engine.finish()
         var record = TakeRecord(fileURL: result.fileURL, createdAt: Date(), duration: result.duration,
                                 status: result.succeeded ? status : .incomplete,

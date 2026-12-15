@@ -101,6 +101,12 @@ public final class MovieWriter: @unchecked Sendable {
     /// Begin accepting media; the session starts at the next video frame.
     public func beginAccepting() { accepting = true }
 
+    /// Stops accepting new frames and clears the start callback (must be called on the writer queue).
+    public func disarm() {
+        accepting = false
+        onSessionStarted = nil
+    }
+
     public var durationSeconds: Double {
         guard let s = sessionStart, lastVideoEnd.isValid else { return 0 }
         return max(0, CMTimeGetSeconds(CMTimeSubtract(lastVideoEnd, s)))
@@ -195,7 +201,11 @@ public final class MovieWriter: @unchecked Sendable {
 
     /// Finalizes the movie. The completion runs on an AVFoundation queue.
     public func finish(completion: @escaping @Sendable (FinalizeResult) -> Void) {
-        guard !finished else { return }
+        guard !finished else {
+            completion(FinalizeResult(fileURL: url, duration: durationSeconds, succeeded: false,
+                                      error: failure ?? "Recording was already finalized."))
+            return
+        }
         finished = true
         accepting = false
         let url = self.url

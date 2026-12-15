@@ -11,7 +11,9 @@ final class FakeEngine: RecordingEngine {
     var finishSucceeded = true
     var calls: [String] = []
     var startGate: CheckedContinuation<Void, Never>?
+    var finishGate: CheckedContinuation<Void, Never>?
     var holdStart = false
+    var holdFinish = false
     var currentVideoFormat: String? = "1920×1080 @ 30 fps"
     var currentMicrophoneName: String? = "Test Mic"
 
@@ -29,6 +31,7 @@ final class FakeEngine: RecordingEngine {
     }
     func finish() async -> FinalizeResult {
         calls.append("finish")
+        if holdFinish { await withCheckedContinuation { finishGate = $0 } }
         let url = prepared!
         try? Data("movie".utf8).write(to: url)
         return FinalizeResult(fileURL: url, duration: 2.5, succeeded: finishSucceeded,
@@ -172,6 +175,60 @@ final class TakeControllerTests: XCTestCase {
         await waitFor(c) { $0.isRecording }
         await c.finishForTermination()
         if case .saved = c.state {} else { XCTFail("expected saved, got \(c.state)") }
+    }
+
+    func testRapidCancelCountdownAndRestartDoesNotCancelNewTake() async {
+        let engine = FakeEngine()
+        let c = TakeController(engine: engine, sleep: { _ in try await Task.sleep(nanoseconds: 60_000_000) })
+        var states: [String] = []
+        c.onStateChange = { states.append($0.label) }
+
+        c.start(outputURL: url, audioOffsetMs: 0)
+        await waitFor(c) { if case .countdown = $0 { return true } else { return false } }
+        c.cancelCountdown()
+        XCTAssertEqual(c.state, .idle)
+
+        // Immediately start a new take before the cancelled task drains.
+        c.countdownEnabled = false
+        c.start(outputURL: url, audioOffsetMs: 0)
+        await waitFor(c) { $0.isRecording }
+
+        // Cancellation must run exactly once (for take #1) and never cancel take #2.
+        XCTAssertEqual(engine.calls.filter { $0 == "cancel" }.count, 1)
+        XCTAssertEqual(engine.calls.filter { $0 == "prepare" }.count, 2)
+        c.stop()
+        await waitFor(c) { if case .saved = $0 { return true } else { return false } }
+        XCTAssertEqual(c.takes.count, 1)
+        XCTAssertTrue(states.contains("Recording"))
+        XCTAssertTrue(states.contains("Saving…"))
+        XCTAssertTrue(states.contains("Saved"))
+    }
+
+    func testTerminationDuringStoppingWaitsForInFlightFinalize() async {
+        let engine = FakeEngine()
+        engine.holdFinish = true
+        let c = TakeController(engine: engine, sleep: { _ in })
+        c.countdownEnabled = false
+        c.start(outputURL: url, audioOffsetMs: 0)
+        await waitFor(c) { $0.isRecording }
+
+        c.stop()
+        await waitFor(c) { _ in engine.finishGate != nil }
+        XCTAssertEqual(c.state, .stopping)
+
+        var termDone = false
+        let termTask = Task { @MainActor in
+            await c.finishForTermination()
+            termDone = true
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(termDone, "finishForTermination must wait while stopping is in flight")
+
+        engine.finishGate?.resume()
+        await termTask.value
+        XCTAssertTrue(termDone)
+        if case .saved = c.state {} else { XCTFail("expected saved, got \(c.state)") }
+        XCTAssertEqual(engine.calls.filter { $0 == "finish" }.count, 1)
     }
 }
 

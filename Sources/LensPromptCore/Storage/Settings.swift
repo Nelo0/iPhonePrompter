@@ -6,6 +6,12 @@ public struct PromptStyle: Codable, Equatable, Sendable {
     public var fontSize: Double = 30
     public var lineSpacing: Double = 6
     public var backgroundOpacity: Double = 0.85
+    /// Translucent dark scrim drawn over the live camera preview inside the merged teleprompter box.
+    public var cameraOverlayOpacity: Double = 0.45
+    /// Optional independent width (pt) for the centered caption column; nil fills the panel width.
+    public var captionWidth: Double? = nil
+    /// Optional independent width (pt) for the centered camera preview; nil fills the panel width.
+    public var cameraPreviewWidth: Double? = nil
     public var activeLineEmphasis: Double = 0.7   // 0 = none, 1 = strong dimming of other lines
     public var activeEdge: ActiveLineEdge = .bottom
     /// Extra distance in points between the panel edge and the active line block.
@@ -21,6 +27,13 @@ public struct PromptStyle: Codable, Equatable, Sendable {
         func v<T: Decodable>(_ k: CodingKeys, _ def: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? def }
         fontSize = v(.fontSize, d.fontSize); lineSpacing = v(.lineSpacing, d.lineSpacing)
         backgroundOpacity = v(.backgroundOpacity, d.backgroundOpacity)
+        cameraOverlayOpacity = min(0.95, max(0.0, v(.cameraOverlayOpacity, d.cameraOverlayOpacity)))
+        if let cw: Double = try? c.decodeIfPresent(Double.self, forKey: .captionWidth) {
+            captionWidth = min(2000, max(160, cw))
+        }
+        if let vw: Double = try? c.decodeIfPresent(Double.self, forKey: .cameraPreviewWidth) {
+            cameraPreviewWidth = min(2000, max(160, vw))
+        }
         activeLineEmphasis = v(.activeLineEmphasis, d.activeLineEmphasis)
         activeEdge = v(.activeEdge, d.activeEdge); edgeInset = v(.edgeInset, d.edgeInset)
         upcomingLinesBelow = min(3, max(0, v(.upcomingLinesBelow, d.upcomingLinesBelow)))
@@ -63,6 +76,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         set { clusterSide = newValue.side; clusterAtBottom = newValue.atBottom; lensOffset = newValue.lensOffset }
     }
 
+    public var effectiveActiveEdge: ActiveLineEdge {
+        LayoutGeometry.effectiveActiveEdge(arrangement: arrangement, fallback: style.activeEdge)
+    }
+
     public var cameraID: String?
     public var cameraName: String?
     public var microphoneID: String?
@@ -72,9 +89,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var countdownEnabled = true
     public var previewMirrored = false
     public var showFramingGuides = false
+    public var showFramingCoach = true
     public var previewHidden = false
+    public var showCameraInPrompt = true
     public var promptMode: PromptMode = .speech
-    public var wordsPerMinute: Double = 140
     public var scrollPointsPerSecond: Double = 30
     public var style = PromptStyle()
     public var promptFrame: SavedFrame?
@@ -88,8 +106,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var guideOpacity: Double = 0.8
     public var promptVisible = true
     public var scriptPosition: Int = 0
-    public var lastPresetName: String?
-    public var speechFollowingEnabled = true
 
     public init() {}
 
@@ -104,9 +120,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         countdownEnabled = v(.countdownEnabled, d.countdownEnabled)
         previewMirrored = v(.previewMirrored, d.previewMirrored)
         showFramingGuides = v(.showFramingGuides, d.showFramingGuides)
+        showFramingCoach = v(.showFramingCoach, d.showFramingCoach)
         previewHidden = v(.previewHidden, d.previewHidden)
+        showCameraInPrompt = v(.showCameraInPrompt, d.showCameraInPrompt)
         promptMode = v(.promptMode, d.promptMode)
-        wordsPerMinute = v(.wordsPerMinute, d.wordsPerMinute)
         scrollPointsPerSecond = min(150, max(5, v(.scrollPointsPerSecond, d.scrollPointsPerSecond)))
         style = v(.style, d.style)
         promptFrame = v(.promptFrame, d.promptFrame); phoneFrame = v(.phoneFrame, d.phoneFrame)
@@ -115,7 +132,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         arrangement = v(.arrangement, d.arrangement); layoutLocked = v(.layoutLocked, d.layoutLocked)
         guideVisible = v(.guideVisible, d.guideVisible); guideOpacity = v(.guideOpacity, d.guideOpacity)
         promptVisible = v(.promptVisible, d.promptVisible)
-        scriptPosition = v(.scriptPosition, d.scriptPosition); lastPresetName = v(.lastPresetName, d.lastPresetName)
-        speechFollowingEnabled = v(.speechFollowingEnabled, d.speechFollowingEnabled)
+        scriptPosition = v(.scriptPosition, d.scriptPosition)
     }
 }

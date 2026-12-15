@@ -75,6 +75,25 @@ final class LayoutTests: XCTestCase {
         XCTAssertEqual(s.width, 801, accuracy: 2)
         XCTAssertEqual(LayoutGeometry.initialPhoneSize(screenWidthPoints: 1512, screenWidthMM: nil), CGSize(width: 520, height: 250))
     }
+
+    func testEffectiveActiveEdgeMapping() {
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .phoneBelowText, fallback: .top), .bottom)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .phoneBelowText, fallback: .center), .bottom)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .phoneAboveText, fallback: .bottom), .top)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .phoneAboveText, fallback: .center), .top)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .free, fallback: .top), .top)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .free, fallback: .center), .center)
+        XCTAssertEqual(LayoutGeometry.effectiveActiveEdge(arrangement: .free, fallback: .bottom), .bottom)
+
+        var settings = AppSettings()
+        settings.style.activeEdge = .center
+        settings.arrangement = .phoneBelowText
+        XCTAssertEqual(settings.effectiveActiveEdge, .bottom)
+        settings.arrangement = .phoneAboveText
+        XCTAssertEqual(settings.effectiveActiveEdge, .top)
+        settings.arrangement = .free
+        XCTAssertEqual(settings.effectiveActiveEdge, .center)
+    }
 }
 
 final class StorageTests: XCTestCase {
@@ -119,7 +138,44 @@ final class StorageTests: XCTestCase {
         let s = store.loadSettings()
         XCTAssertEqual(s.audioOffsetMs, 1000, "clamped to the supported range")
         XCTAssertEqual(s.promptMode, .manual)
+        XCTAssertTrue(s.showCameraInPrompt, "older settings files default to merged camera preview in prompt")
         XCTAssertEqual(s.style, PromptStyle())
+        XCTAssertEqual(s.style.cameraOverlayOpacity, 0.45, accuracy: 0.0001)
+    }
+
+    func testMergedCameraOverlaySettingsDecodeAndClamp() throws {
+        let store = LocalStore(root: root)
+        // Simulate an older settings.json with high backgroundOpacity and no cameraOverlayOpacity or showCameraInPrompt.
+        let legacyJSON = #"{"style": {"backgroundOpacity": 0.91, "fontSize": 20}}"#
+        try Data(legacyJSON.utf8).write(to: root.appendingPathComponent("settings.json"))
+        let legacy = store.loadSettings()
+        XCTAssertTrue(legacy.showCameraInPrompt)
+        XCTAssertEqual(legacy.style.backgroundOpacity, 0.91, accuracy: 0.0001)
+        XCTAssertEqual(legacy.style.cameraOverlayOpacity, 0.45, accuracy: 0.0001)
+
+        // Out-of-range cameraOverlayOpacity clamps cleanly to 0...0.95.
+        let clampedJSON = #"{"showCameraInPrompt": false, "style": {"cameraOverlayOpacity": 2.5}}"#
+        try Data(clampedJSON.utf8).write(to: root.appendingPathComponent("settings.json"))
+        let clamped = store.loadSettings()
+        XCTAssertFalse(clamped.showCameraInPrompt)
+        XCTAssertEqual(clamped.style.cameraOverlayOpacity, 0.95, accuracy: 0.0001)
+
+        let negativeJSON = #"{"style": {"cameraOverlayOpacity": -0.5}}"#
+        try Data(negativeJSON.utf8).write(to: root.appendingPathComponent("settings.json"))
+        XCTAssertEqual(store.loadSettings().style.cameraOverlayOpacity, 0.0, accuracy: 0.0001)
+
+        // Independent captionWidth & cameraPreviewWidth decode, default to nil, and clamp cleanly.
+        let widthsJSON = #"{"style": {"captionWidth": 320, "cameraPreviewWidth": 640}}"#
+        try Data(widthsJSON.utf8).write(to: root.appendingPathComponent("settings.json"))
+        let widths = store.loadSettings()
+        XCTAssertEqual(widths.style.captionWidth, 320)
+        XCTAssertEqual(widths.style.cameraPreviewWidth, 640)
+
+        let clampedWidthsJSON = #"{"style": {"captionWidth": 50, "cameraPreviewWidth": 9000}}"#
+        try Data(clampedWidthsJSON.utf8).write(to: root.appendingPathComponent("settings.json"))
+        let clampedWidths = store.loadSettings()
+        XCTAssertEqual(clampedWidths.style.captionWidth, 160)
+        XCTAssertEqual(clampedWidths.style.cameraPreviewWidth, 2000)
     }
 
     func testReadScriptFileRejectsNonUTF8AndStripsBOM() throws {
@@ -130,6 +186,48 @@ final class StorageTests: XCTestCase {
         let bad = root.appendingPathComponent("bad.txt")
         try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: bad)
         XCTAssertThrowsError(try LocalStore.readScriptFile(bad))
+    }
+
+    func testLegacyRemovedKeysStillDecodeCleanly() throws {
+        let store = LocalStore(root: root)
+        let json = #"{"wordsPerMinute": 165, "speechFollowingEnabled": false, "lastPresetName": "Desk", "audioOffsetMs": 80}"#
+        try Data(json.utf8).write(to: root.appendingPathComponent("settings.json"))
+        let loaded = store.loadSettings()
+        XCTAssertEqual(loaded.audioOffsetMs, 80)
+    }
+
+    func testConcurrentSavesAreThreadSafe() throws {
+        let store = LocalStore(root: root)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.localstore.concurrent", attributes: .concurrent)
+        let errorsLock = NSLock()
+        var errors: [Error] = []
+
+        for i in 0..<40 {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                do {
+                    var s = AppSettings()
+                    s.audioOffsetMs = (i % 10) * 10
+                    s.scriptPosition = i
+                    try store.saveSettings(s)
+                    try store.saveScript("Script version \(i)")
+                    let take = TakeRecord(fileURL: URL(fileURLWithPath: "/tmp/t\(i).mov"),
+                                          createdAt: Date(timeIntervalSince1970: Double(i)),
+                                          duration: 1.5, status: .complete)
+                    try store.saveTakes([take])
+                    _ = store.loadSettings()
+                    _ = store.loadTakes()
+                } catch {
+                    errorsLock.withLock { errors.append(error) }
+                }
+            }
+        }
+        group.wait()
+        XCTAssertTrue(errors.isEmpty, "Concurrent saves failed: \(errors)")
+        XCTAssertNotNil(store.loadScript())
+        XCTAssertEqual(store.loadTakes().count, 1)
     }
 }
 

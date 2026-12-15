@@ -4,8 +4,8 @@ import CoreMedia
 @testable import LensPromptCore
 
 final class CaptureAudioTests: XCTestCase {
-    private func roundTrip(channels: Int, interleaved: Bool, common: AVAudioCommonFormat,
-                           activeChannel: Int?, value: Float = 0.5) throws -> AVAudioPCMBuffer {
+    private func makeSampleBuffer(channels: Int, interleaved: Bool, common: AVAudioCommonFormat,
+                                  activeChannel: Int?, value: Float = 0.5) throws -> CMSampleBuffer {
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: common, sampleRate: 48000,
                                                channels: AVAudioChannelCount(channels), interleaved: interleaved))
         let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128))
@@ -37,6 +37,13 @@ final class CaptureAudioTests: XCTestCase {
         XCTAssertEqual(CMSampleBufferSetDataBufferFromAudioBufferList(sb, blockBufferAllocator: nil,
                        blockBufferMemoryAllocator: nil, flags: 0, bufferList: pcm.audioBufferList), noErr)
         XCTAssertEqual(CMSampleBufferSetDataReady(sb), noErr)
+        return sb
+    }
+
+    private func roundTrip(channels: Int, interleaved: Bool, common: AVAudioCommonFormat,
+                           activeChannel: Int?, value: Float = 0.5) throws -> AVAudioPCMBuffer {
+        let sb = try makeSampleBuffer(channels: channels, interleaved: interleaved, common: common,
+                                      activeChannel: activeChannel, value: value)
         return try XCTUnwrap(CaptureAudio.pcmBuffer(sb))
     }
 
@@ -69,5 +76,24 @@ final class CaptureAudioTests: XCTestCase {
                                   common: .pcmFormatFloat32, activeChannel: nil)))
         XCTAssertEqual(levels.rms, AudioLevels.floorDB)
         XCTAssertEqual(levels.peak, AudioLevels.floorDB)
+    }
+
+    func testSampleBufferLevelsFastPathMatchesPCMBuffer() throws {
+        let configs: [(Int, Bool, AVAudioCommonFormat, Int?)] = [
+            (2, true, .pcmFormatFloat32, 1),
+            (1, true, .pcmFormatFloat32, 0),
+            (2, false, .pcmFormatFloat32, 1),
+            (1, false, .pcmFormatInt16, 0),
+            (2, true, .pcmFormatFloat32, nil),
+        ]
+        for (channels, interleaved, common, active) in configs {
+            let sb = try makeSampleBuffer(channels: channels, interleaved: interleaved,
+                                          common: common, activeChannel: active)
+            let direct = try XCTUnwrap(CaptureAudio.levels(from: sb))
+            let pcm = try XCTUnwrap(CaptureAudio.pcmBuffer(sb))
+            let fromPCM = try XCTUnwrap(CaptureAudio.levels(pcm))
+            XCTAssertEqual(direct.rms, fromPCM.rms, accuracy: 0.001)
+            XCTAssertEqual(direct.peak, fromPCM.peak, accuracy: 0.001)
+        }
     }
 }

@@ -1,401 +1,375 @@
 import SwiftUI
-import AppKit
 import LensPromptCore
 
-struct SidebarView: View {
+/// Warm parchment right margin rail: live camera check, segmented mic meter,
+/// prompt controls, and compact take/recordings footer.
+struct MarginRailView: View {
     @Bindable var model: AppModel
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "viewfinder").font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(StudioTheme.accent)
-                    .frame(width: 30, height: 30).background(StudioTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                Text("iPhonePrompt").font(.system(size: 14, weight: .semibold))
-                Spacer()
-            }.padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 14)
-            VStack(spacing: 4) {
-                SidebarItem(title: "Recording studio", icon: "video", selected: !model.showRecordings) {}
-                SidebarItem(title: "Recordings", icon: "film.stack", selected: model.showRecordings) { model.openRecordings() }
-            }.padding(.horizontal, 10)
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    CameraSection(model: model)
-                    MicrophoneSection(model: model)
-                    sidebarHeading("Teleprompter").padding(.top, 8)
-                    PromptSection(model: model)
-                }.padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 14)
-            }.scrollIndicators(.hidden)
-            VStack(alignment: .leading, spacing: 4) {
-                sidebarHeading("Setup").padding(.top, 8)
-                SidebarItem(title: "Phone placement", icon: "iphone.gen3.landscape", selected: false) { settings(.placement) }
-                SidebarItem(title: "Studio settings", icon: "slider.horizontal.3", selected: false) { settings(.teleprompter) }
-            }.padding(.horizontal, 12).padding(.bottom, 10)
+                VStack(alignment: .leading, spacing: 14) {
+                    CameraRailSection(model: model)
+                    MicrophoneRailSection(model: model)
+                    Divider().overlay(StudioTheme.border)
+                    PromptControlSection(model: model)
+                }
+                .padding(20)
+            }
             Divider().overlay(StudioTheme.border)
-            HStack(spacing: 7) {
-                Image(systemName: "lock.shield").font(.system(size: 11))
-                Text("Private. On your Mac.").font(.system(size: 11))
-                Spacer()
-                Text("0.1").font(.system(size: 10, design: .monospaced))
-            }.foregroundStyle(StudioTheme.secondary).padding(.horizontal, 16).padding(.vertical, 12)
+            MarginTakesFooter(model: model)
         }
-        .background(StudioTheme.sidebar)
-    }
-    private func settings(_ tab: StudioSettingsTab) { model.studioSettingsTab = tab; model.showStudioSettings = true }
-    private func sidebarHeading(_ title: String) -> some View {
-        Text(title).font(.system(size: 10, weight: .medium)).tracking(1.1)
-            .textCase(.uppercase).foregroundStyle(StudioTheme.secondary).padding(.horizontal, 8).padding(.bottom, 3)
+        .background(StudioTheme.margin)
     }
 }
 
-struct SidebarItem: View {
-    let title: String
-    let icon: String
-    var selected = false
-    let action: () -> Void
+private struct CameraRailSection: View {
+    @Bindable var model: AppModel
+
+    private var cameraTitle: String {
+        if model.selectedCameraMissing { return "\(model.settings.cameraName ?? "Camera") · offline" }
+        if let id = model.settings.cameraID, let cam = model.cameras.first(where: { $0.id == id }) { return cam.name }
+        return model.settings.cameraName ?? "Select camera"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.cameraHealth.isLive ? StudioTheme.liveGreen : (model.captureDisabled ? StudioTheme.secondary.opacity(0.5) : Color.orange))
+                    .frame(width: 8, height: 8)
+                Menu {
+                    Button { model.selectCamera(nil) } label: {
+                        if model.settings.cameraID == nil { Label("None", systemImage: "checkmark") } else { Text("None") }
+                    }
+                    Divider()
+                    ForEach(model.cameras) { cam in
+                        Button { model.selectCamera(cam.id) } label: {
+                            if model.settings.cameraID == cam.id { Label(cam.name, systemImage: "checkmark") } else { Text(cam.name) }
+                        }
+                    }
+                    if model.cameras.isEmpty { Text("No cameras found") }
+                } label: {
+                    Text(cameraTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(StudioTheme.text)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true).tint(StudioTheme.text)
+                .disabled(model.inputsLocked || model.captureDisabled)
+                .help("Choose camera")
+
+                Spacer(minLength: 4)
+
+                RailIconToggle(icon: "grid", active: model.settings.showFramingGuides, help: "Toggle framing grid") {
+                    model.settings.showFramingGuides.toggle()
+                }
+                RailIconToggle(icon: "viewfinder", active: model.settings.showFramingCoach, help: "Toggle framing guide") {
+                    model.settings.showFramingCoach.toggle()
+                }
+                RailIconToggle(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                               active: model.settings.previewMirrored, help: "Mirror preview (recordings unchanged)") {
+                    model.settings.previewMirrored.toggle()
+                }
+                Menu {
+                    Button("Refresh devices") { model.refreshDevices() }.disabled(model.inputsLocked || model.captureDisabled)
+                    Button("Reconnect camera") { model.reconnect() }.disabled(model.inputsLocked || model.captureDisabled)
+                    Divider()
+                    Button("Hide studio rail") { model.settings.previewHidden = true }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .medium)).foregroundStyle(StudioTheme.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(StudioTheme.secondary)
+                .help("Camera options")
+            }
+
+            PreviewPane(model: model)
+                .aspectRatio(model.videoAspect, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+
+            if model.cameraHealth.isLive || model.formatNote != nil {
+                HStack(spacing: 6) {
+                    if model.cameraHealth.isLive {
+                        Text(model.videoFormatText.replacingOccurrences(of: " @ ", with: " · "))
+                            .font(.system(size: 10, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let note = model.formatNote {
+                        Text(note).font(.system(size: 10, weight: .medium)).foregroundStyle(StudioTheme.warning).lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct RailIconToggle: View {
+    let icon: String, active: Bool, help: String, action: () -> Void
     @State private var hovering = false
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                Image(systemName: icon).font(.system(size: 13)).frame(width: 18)
-                Text(title).font(.system(size: 12, weight: selected ? .medium : .regular))
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(selected ? StudioTheme.text : StudioTheme.secondary)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.white.opacity(selected ? 0.065 : hovering ? 0.035 : 0), in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovering = $0 }
-    }
-}
-
-struct SectionBox<Content: View>: View {
-    let title: String
-    let systemImage: String
-    @ViewBuilder var content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label(title, systemImage: systemImage)
-                .font(.system(size: 11, weight: .medium)).foregroundStyle(StudioTheme.secondary)
-            content
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? StudioTheme.accent : StudioTheme.secondary)
+                .frame(width: 24, height: 24)
+                .background(active ? StudioTheme.accentSoft : hovering ? StudioTheme.raised : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6))
         }
-        .padding(.horizontal, 8).padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
     }
 }
 
-struct CameraSection: View {
+private struct MicrophoneRailSection: View {
     @Bindable var model: AppModel
-    var body: some View {
-        SectionBox(title: "Camera", systemImage: "video") {
-            HStack(spacing: 5) {
-                Picker("Camera", selection: Binding(get: { model.settings.cameraID ?? "" }, set: { model.selectCamera($0.isEmpty ? nil : $0) })) {
-                    Text("Select camera").tag("")
-                    ForEach(model.cameras) { c in Text(c.name).tag(c.id) }
-                    if model.selectedCameraMissing, let id = model.settings.cameraID {
-                        Text("\(model.settings.cameraName ?? "Camera") · offline").tag(id)
-                    }
-                }.labelsHidden().disabled(model.inputsLocked || model.captureDisabled)
-                Menu {
-                    Button("Refresh devices") { model.refreshDevices() }
-                    Button("Reconnect camera") { model.reconnect() }
-                    Divider()
-                    Text("Continuity Camera selects the iPhone lens.")
-                } label: { Image(systemName: "ellipsis") }
-                .menuStyle(.borderlessButton).frame(width: 18)
-                .disabled(model.inputsLocked || model.captureDisabled).help("Camera options")
-            }
-            HStack(spacing: 5) {
-                Circle().fill(model.cameraHealth.isLive ? Color.green.opacity(0.8) : Color.orange).frame(width: 5, height: 5)
-                Text(model.cameraHealth.isLive ? "Connected" : model.cameraHealth.label).lineLimit(2)
-                Spacer(minLength: 2)
-                if model.cameraHealth.isLive { Text(model.videoFormatText.replacingOccurrences(of: " @ ", with: " · ")).lineLimit(1).minimumScaleFactor(0.8) }
-            }.font(.system(size: 10)).foregroundStyle(StudioTheme.secondary)
-            if let note = model.formatNote { Text(note).font(.caption2).foregroundStyle(.orange) }
-        }
+
+    private var micTitle: String {
+        if model.selectedMicrophoneMissing { return "\(model.settings.microphoneName ?? "Mic") · offline" }
+        if let id = model.settings.microphoneID, let mic = model.microphones.first(where: { $0.id == id }) { return mic.name }
+        return model.settings.microphoneName ?? "Select microphone"
     }
-}
 
-struct LevelMeter: View {
-    let meter: LevelMeterModel
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.07))
-                Capsule().fill(meter.clipping ? Color.red : Color.green.opacity(0.7))
-                    .frame(width: geo.size.width * LevelMeterModel.fraction(meter.rmsDB))
-                Rectangle().fill(Color.white.opacity(0.7)).frame(width: 1)
-                    .offset(x: max(0, geo.size.width * LevelMeterModel.fraction(meter.heldPeakDB) - 1))
-            }
-        }.frame(height: 4)
-        .accessibilityLabel("Microphone level").accessibilityValue("\(Int(meter.rmsDB)) decibels")
-    }
-}
-
-struct MicrophoneSection: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        SectionBox(title: "Microphone", systemImage: "mic") {
-            Picker("Microphone", selection: Binding(get: { model.settings.microphoneID ?? "" }, set: { model.selectMicrophone($0.isEmpty ? nil : $0) })) {
-                Text("Select microphone").tag("")
-                ForEach(model.microphones) { Text($0.name).tag($0.id) }
-                if model.selectedMicrophoneMissing, let id = model.settings.microphoneID {
-                    Text("\(model.settings.microphoneName ?? "Microphone") · offline").tag(id)
-                }
-            }.labelsHidden().disabled(model.inputsLocked || model.captureDisabled)
-            LevelMeter(meter: model.meter)
-            HStack {
-                Text(model.micFormatText)
-                Spacer()
-                Text(model.meter.clipping ? "Clipping" : String(format: "%.0f dB", model.meter.heldPeakDB))
-                    .foregroundStyle(model.meter.clipping ? Color.red : StudioTheme.secondary)
-            }.font(.system(size: 10, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
-            if model.selectedMicrophoneMissing || model.micHealth == .noInput {
-                Text(model.selectedMicrophoneMissing ? "Microphone disconnected" : "Waiting for microphone audio")
-                    .font(.system(size: 10)).foregroundStyle(.orange)
-            }
-        }
-    }
-}
-
-// MARK: Output and sync
-
-struct OutputSection: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        SectionBox(title: "Recording", systemImage: "externaldrive") {
-            Text(model.outputFolder.path).font(.caption).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-            HStack {
-                Button("Choose Folder…") { model.chooseOutputFolder() }.disabled(model.takes.state.isBusy)
-                Button("Show") { NSWorkspace.shared.open(model.outputFolder) }
-            }
-            .controlSize(.small)
-            Divider()
-            Text("Audio sync offset").font(.subheadline)
-            HStack {
-                Slider(value: Binding(get: { Double(model.settings.audioOffsetMs) },
-                                      set: { model.settings.audioOffsetMs = Int(($0 / 10).rounded() * 10) }),
-                       in: -1000...1000)
-                    .disabled(model.takes.state.isBusy)
-                Stepper("", value: $model.settings.audioOffsetMs, in: -1000...1000, step: 10).labelsHidden()
-                    .disabled(model.takes.state.isBusy)
-            }
-            HStack {
-                Text("\(model.settings.audioOffsetMs > 0 ? "+" : "")\(model.settings.audioOffsetMs) ms").font(.caption.monospacedDigit())
-                Spacer()
-                Button("Reset to 0") { model.settings.audioOffsetMs = 0 }.controlSize(.small).disabled(model.takes.state.isBusy)
-            }
-            Text("Positive values delay the audio relative to the video. Use a clap test: if the clap sound comes before the hands meet, increase the value.")
-                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-// MARK: Prompt
-
-struct PromptSection: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("Prompt mode", selection: Binding(get: { model.promptMode }, set: { model.setPromptMode($0) })) {
-                Text("Voice").tag(PromptMode.speech)
-                Text("Fixed").tag(PromptMode.fixedSpeed)
-                Text("Manual").tag(PromptMode.manual)
-            }.pickerStyle(.segmented).labelsHidden()
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                Button { model.toggleTracking() } label: {
-                    Label(model.promptRunning ? "Pause" : "Start prompt", systemImage: model.promptRunning ? "pause.fill" : "play.fill")
-                        .frame(maxWidth: .infinity)
-                }.buttonStyle(StudioButtonStyle()).disabled(model.promptMode == .manual)
-                Button { model.resetToStart() } label: { Image(systemName: "arrow.counterclockwise") }
-                    .buttonStyle(StudioButtonStyle()).help("Back to script start").accessibilityLabel("Reset prompt")
+                HStack(spacing: 5) {
+                    Image(systemName: "mic").font(.system(size: 12)).foregroundStyle(StudioTheme.secondary)
+                    Menu {
+                        Button { model.selectMicrophone(nil) } label: {
+                            if model.settings.microphoneID == nil { Label("None", systemImage: "checkmark") } else { Text("None") }
+                        }
+                        Divider()
+                        ForEach(model.microphones) { mic in
+                            Button { model.selectMicrophone(mic.id) } label: {
+                                if model.settings.microphoneID == mic.id { Label(mic.name, systemImage: "checkmark") } else { Text(mic.name) }
+                            }
+                        }
+                        if model.microphones.isEmpty { Text("No microphones found") }
+                    } label: {
+                        Text(micTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(StudioTheme.text)
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true).tint(StudioTheme.text)
+                    .disabled(model.inputsLocked || model.captureDisabled)
+                    .help("Choose microphone")
+                }
+
+                Spacer(minLength: 6)
+                AudioMeterView(audioMeter: model.audioMeter)
             }
-            TrackingDot(status: model.trackingStatus, running: model.promptRunning, mode: model.promptMode)
-            if model.promptMode == .fixedSpeed {
-                HStack {
+            AudioMeterStatusLine(audioMeter: model.audioMeter, micMissing: model.selectedMicrophoneMissing, captureDisabled: model.captureDisabled)
+        }
+    }
+}
+
+/// Observes ONLY `AudioMeterState` so 10 Hz level ticks never re-render the rest of the studio.
+struct AudioMeterView: View {
+    let audioMeter: AudioMeterState
+    private let segments = 22
+
+    var body: some View {
+        let m = audioMeter.meter
+        let rmsBars = Int((LevelMeterModel.fraction(m.rmsDB) * Double(segments)).rounded(.down))
+        let peakBar = m.heldPeakDB > AudioLevels.floorDB + 1
+            ? min(segments - 1, Int((LevelMeterModel.fraction(m.heldPeakDB) * Double(segments)).rounded(.down)))
+            : -1
+        HStack(spacing: 2.5) {
+            ForEach(0..<segments, id: \.self) { i in
+                let lit = i < rmsBars || i == peakBar || (m.clipping && i >= segments - 3)
+                let color: Color = {
+                    guard lit else { return StudioTheme.text.opacity(0.14) }
+                    if i >= 19 { return StudioTheme.recordRed }
+                    if i >= 15 { return StudioTheme.amber }
+                    return StudioTheme.liveGreen
+                }()
+                RoundedRectangle(cornerRadius: 1.5).fill(color).frame(width: 3.5, height: 14)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Microphone level")
+        .accessibilityValue(m.clipping ? "Clipping" : "\(Int(m.rmsDB)) decibels")
+    }
+}
+
+/// Isolated secondary status line observing ONLY `AudioMeterState`.
+private struct AudioMeterStatusLine: View {
+    let audioMeter: AudioMeterState
+    let micMissing: Bool
+    let captureDisabled: Bool
+
+    var body: some View {
+        let m = audioMeter.meter
+        if m.clipping {
+            Text("Input clipping — lower microphone gain").font(.system(size: 10, weight: .medium)).foregroundStyle(StudioTheme.recordRed)
+        } else if micMissing {
+            Text("Microphone disconnected").font(.system(size: 10, weight: .medium)).foregroundStyle(StudioTheme.warning)
+        } else if !captureDisabled && audioMeter.micHealth == .noInput {
+            Text("Waiting for microphone audio").font(.system(size: 10)).foregroundStyle(StudioTheme.secondary)
+        } else if audioMeter.micFormatText != "—" {
+            HStack {
+                Text(audioMeter.micFormatText)
+                Spacer()
+                Text(String(format: "%.0f dB", m.heldPeakDB))
+            }.font(.system(size: 10, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
+        }
+    }
+}
+
+private struct PromptControlSection: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Text("Prompt").font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 6)
+                Picker("Prompt mode", selection: Binding(get: { model.promptMode }, set: { model.setPromptMode($0) })) {
+                    Text("Voice").tag(PromptMode.speech)
+                    Text("Fixed").tag(PromptMode.fixedSpeed)
+                    Text("Manual").tag(PromptMode.manual)
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 196)
+            }
+
+            switch model.promptMode {
+            case .fixedSpeed:
+                HStack(spacing: 8) {
                     Slider(value: Binding(get: { model.scrollPointsPerSecond }, set: { model.setScrollSpeed($0) }), in: 5...150, step: 1)
-                    Text("\(Int(model.scrollPointsPerSecond)) pt/s").font(.system(size: 10, design: .monospaced)).frame(width: 48)
+                    Text("\(Int(model.scrollPointsPerSecond)) pt/s").font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(StudioTheme.secondary).frame(width: 48, alignment: .trailing)
                 }
-            }
-            Toggle("Floating prompt", isOn: $model.settings.promptVisible)
-            Toggle("Focus mode", isOn: $model.readingMode).help("Hide floating prompt controls while reading")
-            if model.promptMode == .speech && model.speechAvailability != .ready {
-                Text(model.speechAvailability.label).font(.system(size: 10)).foregroundStyle(.orange)
-                if model.speechAvailability == .needsDownload {
-                    Button("Enable voice following") { model.downloadSpeechModel() }.buttonStyle(StudioButtonStyle())
+            case .speech:
+                if model.speech.availability == .needsDownload {
+                    HStack(spacing: 8) {
+                        Text("English voice model required").font(.system(size: 11)).foregroundStyle(StudioTheme.warning)
+                        Spacer(minLength: 4)
+                        Button("Enable Voice") { model.downloadSpeechModel() }.buttonStyle(StudioButtonStyle())
+                    }
+                } else if case .downloading(let progress) = model.speech.availability {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Downloading voice model…").font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
+                        ProgressView(value: progress)
+                    }
+                } else if case .unavailable(let reason) = model.speech.availability {
+                    Text(reason).font(.system(size: 11)).foregroundStyle(StudioTheme.warning).lineLimit(3)
+                } else if model.promptRunning {
+                    SpeechTrackingLine(speech: model.speech)
                 }
+            case .manual:
+                HStack(spacing: 6) {
+                    Button { model.previousLine() } label: { Label("Prev", systemImage: "chevron.up").frame(maxWidth: .infinity) }
+                    Button { model.nextLine() } label: { Label("Next", systemImage: "chevron.down").frame(maxWidth: .infinity) }
+                }.buttonStyle(StudioButtonStyle())
             }
-            if model.promptRunning && model.promptMode == .speech && !model.lastHeardText.isEmpty {
-                Text(model.lastHeardText).font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
-                    .lineLimit(3).help("Most recently recognized words")
-            }
-        }.font(.system(size: 11)).toggleStyle(.switch).controlSize(.mini).padding(.horizontal, 8).padding(.vertical, 8)
-    }
-}
 
-struct PromptAppearanceSettings: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        SectionBox(title: "Text & appearance", systemImage: "textformat") {
-            slider("Text size", $model.settings.style.fontSize, 14...96, "%.0f pt")
-            slider("Line spacing", $model.settings.style.lineSpacing, 0...40, "%.0f pt")
-            slider("Background", $model.settings.style.backgroundOpacity, 0.2...1, "%.0f%%", scale: 100)
-            slider("Line emphasis", $model.settings.style.activeLineEmphasis, 0...1, "%.0f%%", scale: 100)
-            slider("Edge margin", $model.settings.style.edgeInset, 0...200, "%.0f pt")
-            if model.promptMode == .speech {
-                Text("Your current line stays at the top. Upcoming text appears below.").font(.caption).foregroundStyle(StudioTheme.secondary)
-            } else {
-                Picker("Active line", selection: $model.settings.style.activeEdge) {
-                    Text("Top").tag(ActiveLineEdge.top)
-                    Text("Center").tag(ActiveLineEdge.center)
-                    Text("Bottom").tag(ActiveLineEdge.bottom)
-                }.pickerStyle(.segmented)
-                if model.settings.style.activeEdge == .bottom {
-                    Stepper("Upcoming lines: \(model.settings.style.upcomingLinesBelow)", value: $model.settings.style.upcomingLinesBelow, in: 0...3)
-                }
-            }
-        }
-    }
-    private func slider(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, _ format: String, scale: Double = 1) -> some View {
-        HStack(spacing: 16) {
-            Text(title).font(.system(size: 12)).frame(width: 100, alignment: .leading)
-            Slider(value: value, in: range)
-            Text(String(format: format, value.wrappedValue * scale)).font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(StudioTheme.secondary).frame(width: 48, alignment: .trailing)
-        }.padding(.vertical, 4)
-    }
-}
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button { model.settings.promptVisible.toggle() } label: {
+                        Label(model.settings.promptVisible ? "Hide Prompt" : "Show Prompt",
+                              systemImage: model.settings.promptVisible ? "rectangle.inset.filled" : "rectangle")
+                            .lineLimit(1).frame(maxWidth: .infinity)
+                    }
+                    .help("Show or hide floating prompt (⇧⌘T)")
 
-// MARK: Placement
+                    Button { model.placementMode.toggle() } label: {
+                        Label(model.placementMode ? "Done aligning" : "Align phone…", systemImage: "iphone.gen3.landscape")
+                            .foregroundStyle(model.placementMode ? StudioTheme.warning : StudioTheme.text)
+                            .lineLimit(1).frame(maxWidth: .infinity)
+                    }
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(model.placementMode ? StudioTheme.warning.opacity(0.65) : .clear))
+                    .help("Align phone outline and lens target (⇧⌘P)")
+                }
+                HStack(spacing: 6) {
+                    Button { model.resetToStart() } label: {
+                        Label("Restart", systemImage: "arrow.counterclockwise").lineLimit(1).frame(maxWidth: .infinity)
+                    }
+                    .help("Back to script start (⌘Home)")
 
-struct PlacementSection: View {
-    @Bindable var model: AppModel
-    @State private var presetName = ""
-    var body: some View {
-        SectionBox(title: "Phone placement", systemImage: "iphone.gen3.landscape") {
-            Toggle("Placement mode", isOn: $model.placementMode)
-                .help("Drag the outline, lens target and prompt into place (Esc to exit)")
-            Picker("Layout", selection: Binding(get: { model.settings.arrangement }, set: {
-                model.settings.arrangement = $0
-                model.panels?.snapPromptToLens()
-            })) {
-                ForEach(PhoneArrangement.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            Divider()
-            Text("Phone orientation").font(.subheadline)
-            Text("Camera cluster: \(model.settings.orientation.label)").font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button("Rotate 180°") { model.rotatePhone180() }
-                    .help("Use when the phone is mounted the other way up: the camera moves to the opposite corner")
-                Button("Flip sides") { model.flipPhoneSides() }
-                    .help("Moves the camera cluster to the other end of the phone")
-            }
-            .controlSize(.small)
-            .disabled(model.settings.layoutLocked)
-            Divider()
-            Text("Phone size on screen").font(.subheadline)
-            Button("Draw phone outline…") { model.panels?.beginDrawingOutline() }
-                .disabled(model.settings.layoutLocked)
-                .help("Drag a box on the screen exactly where the real iPhone covers it (Esc cancels)")
-            SizeRow(label: "Width", value: Double(model.settings.phoneFrame?.width ?? 520), range: 160...2000) {
-                model.panels?.resizeGuide(width: $0)
-            }
-            .disabled(model.settings.layoutLocked)
-            SizeRow(label: "Height", value: Double(model.settings.phoneFrame?.height ?? 250), range: 70...1000) {
-                model.panels?.resizeGuide(height: $0)
-            }
-            .disabled(model.settings.layoutLocked)
-            Button("Reset to iPhone 15 Pro Max estimate") { model.panels?.resetGuideToEstimate() }
-                .controlSize(.small).disabled(model.settings.layoutLocked)
-            Divider()
-            Text("Text box size").font(.subheadline)
-            SizeRow(label: "Width", value: Double(model.settings.promptFrame?.width ?? 640), range: 220...2400) {
-                model.panels?.resizePrompt(width: $0)
-            }
-            .disabled(model.settings.layoutLocked)
-            SizeRow(label: "Height", value: Double(model.settings.promptFrame?.height ?? 170), range: 70...1200) {
-                model.panels?.resizePrompt(height: $0)
-            }
-            .disabled(model.settings.layoutLocked)
-            Divider()
-            Button("Place text beside lens") { model.panels?.snapPromptToLens() }
-                .disabled(model.settings.arrangement == .free || model.settings.layoutLocked)
-                .help("Moves the prompt so its active line sits just above (or below) the lens target")
-            Toggle("Show phone outline", isOn: $model.settings.guideVisible)
-            HStack {
-                Text("Outline opacity").font(.caption)
-                Slider(value: $model.settings.guideOpacity, in: 0.05...1)
-            }
-            Toggle("Lock layout", isOn: $model.settings.layoutLocked)
-            Menu("Move to display") {
-                ForEach(Array(NSScreen.screens.enumerated()), id: \.offset) { _, screen in
-                    Button(screen.localizedName) { model.panels?.move(to: screen) }
+                    Button { model.showStudioSettings = true } label: {
+                        Label("Settings…", systemImage: "slider.horizontal.3").lineLimit(1).frame(maxWidth: .infinity)
+                    }
+                    .disabled(model.takes.state.isBusy)
+                    .help("Prompt and recording settings (⌘,)")
                 }
-            }
-            .disabled(model.settings.layoutLocked)
-            Divider()
-            Text("Presets").font(.subheadline)
-            HStack {
-                TextField("Preset name", text: $presetName).textFieldStyle(.roundedBorder)
-                Button("Save") {
-                    let n = presetName.trimmingCharacters(in: .whitespaces)
-                    model.savePreset(named: n.isEmpty ? "Layout \(model.presets.count + 1)" : n)
-                    presetName = ""
-                }
-            }
-            ForEach(model.presets) { p in
-                HStack {
-                    Button(p.name) { model.applyPreset(p) }.buttonStyle(.link)
-                    Text(p.screenName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                    Button { model.deletePreset(p) } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help("Delete preset")
-                }
-            }
-            Text("Use the outline to restore your phone position. Align the lens marker, then place the text beside it.")
-                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.buttonStyle(StudioButtonStyle())
         }
     }
 }
 
-// MARK: Speech
+/// Isolated voice-tracking indicator observing ONLY `SpeechState`.
+private struct SpeechTrackingLine: View {
+    let speech: SpeechState
 
-struct SpeechSection: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        SectionBox(title: "Speech following", systemImage: "waveform") {
-            Text(model.speechAvailability.label).font(.caption).fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(model.speechAvailability == .ready ? Color.secondary : Color.orange)
-            if model.speechAvailability == .needsDownload {
-                Button("Enable English speech model") { model.downloadSpeechModel() }.controlSize(.small)
-            }
-            if case .downloading(let p) = model.speechAvailability { ProgressView(value: p) }
-            if let l = model.recognitionLatency, model.speechRunning {
-                Text(String(format: "Recognition lag ≈ %.2f s", l)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            if model.speechRunning && model.promptRunning {
-                Text(model.lastHeardText.isEmpty ? "Waiting for recognized words…" : "Heard: \(model.lastHeardText)")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityLabel("Speech recognition: \(model.lastHeardText.isEmpty ? "waiting for words" : model.lastHeardText)")
-            }
-            Text("Voice recognition runs locally. Audio and scripts stay on this Mac.")
-                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    private var dotColor: Color {
+        switch speech.trackingStatus {
+        case .following: return StudioTheme.liveGreen
+        case .listening: return .teal
+        case .uncertain: return StudioTheme.amber
+        case .lost: return StudioTheme.recordRed
+        case .idle: return StudioTheme.secondary
         }
     }
-}
 
+    private var label: String {
+        switch speech.trackingStatus {
+        case .following: return "Following your voice"
+        case .listening: return "Listening…"
+        case .uncertain: return "Matching script…"
+        case .lost: return "Off script — click a phrase to resume"
+        case .idle: return "Ready"
+        }
+    }
 
-/// Slider + stepper for a size in points, applied live.
-struct SizeRow: View {
-    let label: String
-    let value: Double
-    let range: ClosedRange<Double>
-    let apply: (CGFloat) -> Void
     var body: some View {
         HStack(spacing: 6) {
-            Text(label).font(.caption).frame(width: 44, alignment: .leading)
-            Slider(value: Binding(get: { min(max(value, range.lowerBound), range.upperBound) }, set: { apply(CGFloat($0.rounded())) }), in: range)
-            Stepper("", value: Binding(get: { value }, set: { apply(CGFloat($0)) }), in: range, step: 2).labelsHidden()
-            Text("\(Int(value)) pt").font(.caption.monospacedDigit()).frame(width: 52, alignment: .trailing)
+            Circle().fill(dotColor).frame(width: 7, height: 7)
+            Text(label).font(.system(size: 11)).foregroundStyle(StudioTheme.secondary).lineLimit(1)
+            Spacer()
         }
+    }
+}
+
+private struct MarginTakesFooter: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let take = model.displayedTake {
+                HStack(spacing: 6) {
+                    Image(systemName: take.status == .complete ? "film" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(take.status == .complete ? StudioTheme.secondary : Color.orange)
+                    Text(take.fileName).font(.system(size: 11.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text("\(formatDuration(take.duration)) · \(statusText(take))")
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(StudioTheme.secondary).lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    Button { PlayerWindows.open(take.fileURL) } label: { Label("Play", systemImage: "play.fill").lineLimit(1) }
+                        .disabled(model.takes.state.isBusy || !model.recordings.exists(take))
+                    Button { NSWorkspace.shared.activateFileViewerSelecting([take.fileURL]) } label: { Image(systemName: "folder") }
+                        .help("Reveal in Finder").disabled(!model.recordings.exists(take))
+                    Button { model.recordAgainFromStart() } label: { Label("Retake", systemImage: "arrow.counterclockwise").lineLimit(1) }
+                        .disabled(model.takes.state.isBusy || !model.isReadyToRecord)
+                        .help("Record again from start")
+                    Spacer(minLength: 4)
+                    Button("Recordings…") { model.openRecordings() }
+                        .fixedSize().disabled(model.takes.state.isBusy).help("Browse recordings (⇧⌘L)")
+                }.buttonStyle(StudioButtonStyle())
+            } else {
+                HStack(spacing: 8) {
+                    Button { model.chooseOutputFolder() } label: {
+                        Label("Save to \(model.outputFolder.lastPathComponent)", systemImage: "folder").lineLimit(1).truncationMode(.middle)
+                    }
+                    .disabled(model.takes.state.isBusy).help(model.outputFolder.path)
+                    Spacer(minLength: 4)
+                    Button("Recordings…") { model.openRecordings() }
+                        .fixedSize().disabled(model.takes.state.isBusy).help("Browse recordings (⇧⌘L)")
+                }.buttonStyle(StudioButtonStyle())
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .background(StudioTheme.margin)
     }
 }

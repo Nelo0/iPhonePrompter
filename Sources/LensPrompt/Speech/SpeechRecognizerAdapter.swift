@@ -27,18 +27,9 @@ enum SpeechAvailability: Equatable {
     }
 }
 
-/// Recognition is behind this interface so a different local engine can be substituted.
-protocol SpeechRecognizing: AnyObject, Sendable {
-    var events: AsyncStream<SpeechEvent> { get }
-    func start(naturalFormat: AVAudioFormat) async throws
-    /// Non-blocking; safe to call from the capture queue. Buffers are bounded.
-    func append(_ buffer: AVAudioPCMBuffer)
-    func stop() async
-}
-
 /// Local recognition using SpeechAnalyzer + SpeechTranscriber (macOS 26). Audio never
 /// leaves the Mac; models are system-managed assets installed through AssetInventory.
-final class LocalSpeechTranscriberAdapter: SpeechRecognizing, @unchecked Sendable {
+final class SpeechRecognizer: @unchecked Sendable {
     static let locale = Locale(identifier: "en-US")
 
     let events: AsyncStream<SpeechEvent>
@@ -48,6 +39,7 @@ final class LocalSpeechTranscriberAdapter: SpeechRecognizing, @unchecked Sendabl
     private var analyzer: SpeechAnalyzer?
     private var transcriber: SpeechTranscriber?
     private var tasks: [Task<Void, Never>] = []
+    private var stopped = false
     private let lock = NSLock()
     private var fedSeconds: Double = 0
 
@@ -98,18 +90,25 @@ final class LocalSpeechTranscriberAdapter: SpeechRecognizing, @unchecked Sendabl
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .userInitiated, modelRetention: .lingering))
         try await analyzer.prepareToAnalyze(in: analyzerFormat)
 
-        let (inputStream, inputCont) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(400))
-        let (rawStream, rawCont) = AsyncStream<AVAudioPCMBuffer>.makeStream(bufferingPolicy: .bufferingNewest(400))
-        lock.withLock {
+        let (inputStream, inputCont) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(64))
+        let (rawStream, rawCont) = AsyncStream<AVAudioPCMBuffer>.makeStream(bufferingPolicy: .bufferingNewest(64))
+        let alreadyStopped = lock.withLock { () -> Bool in
+            if stopped { return true }
             self.analyzer = analyzer; self.transcriber = transcriber
             self.inputCont = inputCont; self.rawCont = rawCont; self.fedSeconds = 0
+            return false
+        }
+        if alreadyStopped {
+            rawCont.finish()
+            inputCont.finish()
+            return
         }
 
         try await analyzer.start(inputSequence: inputStream)
 
         // Results → hypotheses. Volatile results replace each other; finals commit.
         let eventCont = self.eventCont
-        tasks.append(Task.detached(priority: .userInitiated) { [weak self] in
+        let resultsTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 for try await result in transcriber.results {
                     let text = String(result.text.characters)
@@ -124,10 +123,10 @@ final class LocalSpeechTranscriberAdapter: SpeechRecognizing, @unchecked Sendabl
             } catch {
                 eventCont.yield(.failed("Speech recognition stopped: \(error.localizedDescription). Manual and fixed-speed scrolling still work."))
             }
-        })
+        }
 
         // Format conversion off the capture queue.
-        tasks.append(Task.detached(priority: .userInitiated) { [weak self] in
+        let convertTask = Task.detached(priority: .userInitiated) { [weak self] in
             var converter: SpeechAudioConverter?
             var converterInput: AVAudioFormat?
             for await buffer in rawStream {
@@ -149,28 +148,44 @@ final class LocalSpeechTranscriberAdapter: SpeechRecognizing, @unchecked Sendabl
                 inputCont.yield(AnalyzerInput(buffer: out))
             }
             inputCont.finish()
-        })
+        }
+
+        let shouldCancel = lock.withLock { () -> Bool in
+            if stopped { return true }
+            tasks.append(resultsTask)
+            tasks.append(convertTask)
+            return false
+        }
+        if shouldCancel {
+            resultsTask.cancel()
+            convertTask.cancel()
+        }
     }
 
-    private var fed: Double { lock.lock(); defer { lock.unlock() }; return fedSeconds }
-    private func addFed(_ s: Double) { lock.lock(); fedSeconds += s; lock.unlock() }
+    private var fed: Double { lock.withLock { fedSeconds } }
+    private func addFed(_ s: Double) { lock.withLock { fedSeconds += s } }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        lock.lock(); let c = rawCont; lock.unlock()
+        let c = lock.withLock { rawCont }
         c?.yield(buffer)
     }
 
     func stop() async {
-        let analyzer: SpeechAnalyzer? = lock.withLock {
+        let (analyzer, tasksToCancel): (SpeechAnalyzer?, [Task<Void, Never>]) = lock.withLock {
+            stopped = true
             let a = self.analyzer
+            let t = self.tasks
             rawCont?.finish(); rawCont = nil
+            if t.isEmpty { inputCont?.finish() }
+            inputCont = nil
             self.analyzer = nil; self.transcriber = nil
-            return a
+            self.tasks = []
+            return (a, t)
         }
         if let analyzer {
             try? await analyzer.finalizeAndFinishThroughEndOfInput()
         }
-        tasks.forEach { $0.cancel() }
-        tasks = []
+        tasksToCancel.forEach { $0.cancel() }
+        eventCont.finish()
     }
 }

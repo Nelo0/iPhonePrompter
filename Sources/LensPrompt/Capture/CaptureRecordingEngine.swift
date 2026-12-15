@@ -26,7 +26,7 @@ final class CaptureRecordingEngine: RecordingEngine {
         let snap = capture.stats.snapshot
         let now = CACurrentMediaTime()
         guard capture.currentCamera != nil else { throw RecordingError("Select a camera before recording.") }
-        guard capture.currentMicrophone != nil else { throw RecordingError("Select a microphone before recording.") }
+        guard let mic = capture.currentMicrophone else { throw RecordingError("Select a microphone before recording.") }
         guard now - snap.lastVideo < 1.0, let dims = snap.dims else {
             throw RecordingError("The camera is not delivering video. Check that the iPhone is nearby, unlocked once, and not in use by another app, then choose Reconnect.")
         }
@@ -35,28 +35,37 @@ final class CaptureRecordingEngine: RecordingEngine {
         }
         let folder = url.deletingLastPathComponent()
         if let problem = OutputValidator.validate(folder: folder) { throw RecordingError(problem.message) }
-        let w = try MovieWriter(url: url, video: .init(width: Int(dims.width), height: Int(dims.height), frameRate: capture.frameRate),
+        let fps = capture.frameRate
+        let w = try MovieWriter(url: url, video: .init(width: Int(dims.width), height: Int(dims.height), frameRate: fps),
                                 audioFormat: audioFormat, audioOffsetMs: audioOffsetMs)
         w.onFailure = { [weak self] msg in
             DispatchQueue.main.async { self?.onWriterFailure?(msg) }
         }
         writer = w
-        micName = capture.currentMicrophone?.localizedName
-        formatText = "\(dims.width)×\(dims.height) @ \(Int(capture.frameRate.rounded())) fps, H.264/AAC"
+        micName = mic.localizedName
+        formatText = "\(dims.width)×\(dims.height) @ \(Int(fps.rounded())) fps, H.264/AAC"
         capture.installWriter(w)
     }
+
+    private var cancelPendingStart: (() -> Void)?
 
     func start() async throws {
         guard let w = writer else { throw RecordingError("Recording was not prepared.") }
         let started: Bool = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let once = OnceFlag()
+            let finishStart: @Sendable (Bool) -> Void = { ok in
+                if once.set() { cont.resume(returning: ok) }
+            }
+            cancelPendingStart = { finishStart(false) }
             capture.onDataQueue {
-                w.onSessionStarted = { if once.set() { cont.resume(returning: true) } }
+                w.onSessionStarted = { finishStart(true) }
                 w.beginAccepting()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if once.set() { cont.resume(returning: false) } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finishStart(false) }
         }
+        cancelPendingStart = nil
         if !started {
+            await disarmAndCancel(w)
             throw RecordingError("No video frames arrived within 3 seconds, so recording did not start. Check the camera and try again.")
         }
     }
@@ -66,25 +75,45 @@ final class CaptureRecordingEngine: RecordingEngine {
             return FinalizeResult(fileURL: URL(fileURLWithPath: "/dev/null"), duration: 0, succeeded: false, error: "No active recording.")
         }
         let result: FinalizeResult = await withCheckedContinuation { cont in
-            capture.onDataQueue { w.finish { cont.resume(returning: $0) } }
+            capture.onDataQueue {
+                w.disarm()
+                w.finish { cont.resume(returning: $0) }
+            }
         }
-        capture.installWriter(nil)
-        writer = nil
+        capture.clearWriter(ifSameAs: w)
+        if writer === w { writer = nil }
         return result
     }
 
     func cancelPrepared() async {
+        cancelPendingStart?()
+        cancelPendingStart = nil
         guard let w = writer else { return }
+        let cancelled: Bool = await withCheckedContinuation { cont in
+            capture.onDataQueue {
+                w.disarm()
+                if w.sessionStart == nil {
+                    w.cancel()
+                    self.capture.clearWriter(ifSameAs: w)
+                    cont.resume(returning: true)
+                } else {
+                    cont.resume(returning: false)
+                }
+            }
+        }
+        if cancelled && writer === w { writer = nil }
+    }
+
+    private func disarmAndCancel(_ w: MovieWriter) async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             capture.onDataQueue {
-                if w.sessionStart == nil { w.cancel() }
+                w.disarm()
+                w.cancel()
+                self.capture.clearWriter(ifSameAs: w)
                 cont.resume()
             }
         }
-        if w.sessionStart == nil {
-            capture.installWriter(nil)
-            writer = nil
-        }
+        if writer === w { writer = nil }
     }
 }
 

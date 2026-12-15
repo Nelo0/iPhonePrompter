@@ -19,16 +19,6 @@ public enum AudioLevels {
     public static func measure(_ samples: [Float]) -> (rms: Float, peak: Float) {
         samples.withUnsafeBufferPointer { measure($0) }
     }
-
-    public static func measureInt16(_ samples: UnsafeBufferPointer<Int16>) -> (rms: Float, peak: Float) {
-        guard !samples.isEmpty else { return (floorDB, floorDB) }
-        var sum: Float = 0, peak: Float = 0
-        for s in samples {
-            let f = Float(s) / 32768
-            sum += f * f; peak = max(peak, abs(f))
-        }
-        return (toDB((sum / Float(samples.count)).squareRoot()), toDB(peak))
-    }
 }
 
 /// Meter state with peak hold, clipping indication and silence / no-signal detection.

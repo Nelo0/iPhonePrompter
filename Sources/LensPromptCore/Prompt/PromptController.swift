@@ -33,8 +33,6 @@ public struct PromptController: Equatable, Sendable {
     private var endY: Double = 0
     public var renderedY: Double? { mode == .fixedSpeed && !tokenY.isEmpty ? fixedScrollY : nil }
     public private(set) var tokenCount: Int = 0
-    /// Ratio of comparison tokens to display words (contractions/numbers expand).
-    public private(set) var tokensPerWord: Double = 1
     /// Token indices where display lines start, provided by the view after layout.
     public var lineStarts: [Int] = []
     /// Higher values converge faster. Units: 1/second.
@@ -45,7 +43,6 @@ public struct PromptController: Equatable, Sendable {
     public mutating func load(document: ScriptDocument, position: Int = 0) {
         tokenCount = document.tokens.count
         tokenY = []; endY = 0; fixedScrollY = 0
-        tokensPerWord = document.wordCount > 0 ? Double(document.tokens.count) / Double(document.wordCount) : 1
         lineStarts = document.sentenceStarts
         jump(to: Double(position), animated: false)
     }

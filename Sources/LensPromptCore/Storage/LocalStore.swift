@@ -52,8 +52,8 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func save<T: Encodable>(_ value: T, to url: URL) throws {
-        let data = try encoder.encode(value)
         lock.lock(); defer { lock.unlock() }
+        let data = try encoder.encode(value)
         try data.write(to: url, options: .atomic)
     }
 
